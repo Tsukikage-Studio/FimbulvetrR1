@@ -1,0 +1,12 @@
+# Artifacts and datasets are never committed to the public repo.
+build/
+__pycache__/
+*.pyc
+.venv/
+data/
+checkpoints/
+export/
+*.pt
+*.gguf
+*.bin
+*.parquet

@@ -1,0 +1,370 @@
+﻿// FrostAI P0：纯 C++ 本地大模型推理 CLI
+// 用法见 usage()
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "kernels.h"
+#include "model.h"
+#include "quant.h"
+
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+#endif
+
+namespace {
+
+#ifdef _WIN32
+std::vector<std::string> g_args;
+
+// Windows 下 main(argc, argv) 的 argv 会被 CRT 按 ANSI 代码页(GBK)转换，
+// 中文入参必须从宽字符命令行自行转 UTF-8。
+void initUtf8Args() {
+    int argcW = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &argcW);
+    if (!wargv) return;
+    for (int i = 0; i < argcW; i++) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+        std::string s((size_t)(n > 0 ? n : 0), '\0');
+        if (n > 1) {
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+            s.resize((size_t)(n - 1));
+        }
+        g_args.push_back(std::move(s));
+    }
+    LocalFree(wargv);
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+}
+#endif
+
+void usage() {
+    printf(
+        "FrostAI —— 自研大模型本地推理引擎（GGUF / FrostMol / Q8_0）\n"
+        "\n"
+        "用法:\n"
+        "  frostai -m <model.gguf> -p \"<prompt>\" [选项]\n"
+        "\n"
+        "选项:\n"
+        "  -m, --model <path>     GGUF 模型路径（必填）\n"
+        "  -p, --prompt <text>    输入提示词\n"
+        "  -n, --max-tokens <N>   最多生成 token 数（默认 128）\n"
+        "      --temp <F>         采样温度，0 为贪心（默认 0.7）\n"
+        "      --top-k <N>        top-k 采样（默认 40）\n"
+        "      --top-p <F>        top-p 采样（默认 0.9）\n"
+        "      --threads <N>      CPU 线程数（默认硬件并发，上限 16）\n"
+        "      --ctx <N>          上下文长度上限（默认 2048）\n"
+        "      --seed <N>         随机种子（默认 42）\n"
+        "      --raw              不加 ChatML 模板，直接续写\n"
+        "      --system <text>    自定义 ChatML system 提示（默认不加 system 段）\n"
+        "      --tokenize         只分词并打印 token 与往返校验\n"
+        "      --selftest         对比 SIMD 与标量内核数值（无需模型）\n"
+        "  -h, --help             显示本帮助\n");
+}
+
+// 采样：temp<=0 为贪心；否则温度 + top-k + top-p + 轮盘赌
+int sampleToken(const std::vector<float>& logits, float temp, int topK, float topP, std::mt19937_64& rng) {
+    const int n = (int)logits.size();
+    if (n == 0) return 0;
+    if (temp <= 0.f) {
+        int best = 0;
+        float bv = logits[0];
+        for (int i = 1; i < n; i++) {
+            if (logits[(size_t)i] > bv) {
+                bv = logits[(size_t)i];
+                best = i;
+            }
+        }
+        return best;
+    }
+    std::vector<std::pair<float, int>> v((size_t)n);
+    for (int i = 0; i < n; i++) v[(size_t)i] = {logits[(size_t)i] / temp, i};
+    int k = (topK > 0 && topK < n) ? topK : n;
+    if (k < n) {
+        std::nth_element(v.begin(), v.begin() + k, v.end(),
+                         [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+        v.resize((size_t)k);
+    }
+    std::sort(v.begin(), v.end(),
+              [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.first > b.first; });
+
+    const float maxV = v[0].first;
+    double sum = 0.0;
+    for (const auto& p : v) sum += exp((double)(p.first - maxV));
+
+    int cut = (int)v.size();
+    if (topP > 0.f && topP < 1.f) {
+        double cum = 0.0;
+        for (int i = 0; i < (int)v.size(); i++) {
+            cum += exp((double)(v[(size_t)i].first - maxV)) / sum;
+            if (cum >= (double)topP) {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    // 截断后重新归一化再采样
+    double keepSum = 0.0;
+    for (int i = 0; i < cut; i++) keepSum += exp((double)(v[(size_t)i].first - maxV)) / sum;
+    double r = std::uniform_real_distribution<double>(0.0, keepSum)(rng);
+    double acc = 0.0;
+    for (int i = 0; i < cut; i++) {
+        acc += exp((double)(v[(size_t)i].first - maxV)) / sum;
+        if (r <= acc) return v[(size_t)i].second;
+    }
+    return v[0].second;
+}
+
+std::string escapeVisible(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "\\x%02X", c);
+            out += buf;
+        } else {
+            out.push_back((char)c);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+int kernelSelfTest() {
+    std::mt19937 rng(20261223);
+    std::uniform_real_distribution<float> uf(-1.f, 1.f);
+    std::uniform_int_distribution<int> ui(-128, 127);
+    const int n = 1024;
+    std::vector<float> x((size_t)n);
+    for (auto& v : x) v = uf(rng);
+    double maxErr = 0.0;
+
+    // F32 行点积与向量点积 / 加权累加
+    std::vector<float> wf((size_t)n);
+    for (auto& v : wf) v = uf(rng);
+    float ref = ggmlDotRowScalar(0, reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
+    float got = kernels::dotF32(reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+    float vr = 0.f;
+    for (int i = 0; i < n; i++) vr += wf[(size_t)i] * x[(size_t)i];
+    maxErr = std::fmax(maxErr, (double)fabsf(vr - kernels::vecDotF32(wf.data(), x.data(), n)));
+    std::vector<float> y0((size_t)n), y1((size_t)n);
+    for (int i = 0; i < n; i++) y0[(size_t)i] = y1[(size_t)i] = uf(rng);
+    for (int i = 0; i < n; i++) y0[(size_t)i] += 0.37f * wf[(size_t)i];
+    kernels::vecScaleAdd(y1.data(), wf.data(), 0.37f, n);
+    for (int i = 0; i < n; i++) maxErr = std::fmax(maxErr, (double)fabsf(y0[(size_t)i] - y1[(size_t)i]));
+
+    // F16 行（构造合法偏小 fp16 位型）
+    std::vector<uint16_t> wh((size_t)n);
+    for (int i = 0; i < n; i++) {
+        const uint16_t sign = (uint16_t)((rng() & 1u) << 15);
+        const uint16_t exp = (uint16_t)((7 + (int)(rng() % 8u)) << 10);
+        const uint16_t mant = (uint16_t)(rng() & 0x3FFu);
+        wh[(size_t)i] = (uint16_t)(sign | exp | mant);
+    }
+    ref = ggmlDotRowScalar(1, reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
+    got = kernels::dotF16(reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    // Q8_0 / Q4_0 块行
+    const int nb = n / 32;
+    const uint16_t dHalf = 0x2400; // 0.015625
+    std::vector<uint8_t> wq((size_t)nb * 34);
+    for (int b = 0; b < nb; b++) {
+        std::memcpy(&wq[(size_t)b * 34], &dHalf, 2);
+        for (int j = 0; j < 32; j++) wq[(size_t)b * 34 + 2 + j] = (uint8_t)(int8_t)ui(rng);
+    }
+    ref = ggmlDotRowScalar(8, wq.data(), x.data(), n);
+    got = kernels::dotQ8_0(wq.data(), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    std::vector<uint8_t> w4((size_t)nb * 18);
+    for (int b = 0; b < nb; b++) {
+        std::memcpy(&w4[(size_t)b * 18], &dHalf, 2);
+        for (int j = 0; j < 16; j++) w4[(size_t)b * 18 + 2 + j] = (uint8_t)(rng() & 0xFFu);
+    }
+    ref = ggmlDotRowScalar(2, w4.data(), x.data(), n);
+    got = kernels::dotQ4_0(w4.data(), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    const bool pass = maxErr < 2e-3;
+    printf("[selftest] simd=%s maxAbsDiff=%.3e %s\n", kernels::avx2Enabled() ? "avx2" : "scalar", maxErr,
+           pass ? "PASS" : "FAIL");
+    return pass ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    std::vector<std::string> args;
+#ifdef _WIN32
+    (void)argc;
+    (void)argv;
+    initUtf8Args();
+    args = g_args;
+#else
+    args.assign(argv, argv + argc);
+#endif
+    std::string modelPath, prompt;
+    int maxTokens = 128;
+    int topK = 40;
+    int threads = 0;
+    int maxCtx = 2048;
+    float temp = 0.7f;
+    float topP = 0.9f;
+    uint64_t seed = 42;
+    bool rawMode = false;
+    bool tokenizeMode = false;
+    bool selfTestMode = false;
+    std::string systemOverride;
+    bool systemOverrideSet = false;
+
+    for (int i = 1; i < (int)args.size(); i++) {
+        std::string a = args[(size_t)i];
+        auto need = [&](const char* name) -> std::string {
+            if (i + 1 >= (int)args.size()) {
+                fprintf(stderr, "参数 %s 缺少取值\n", name);
+                exit(1);
+            }
+            return args[(size_t)++i];
+        };
+        if (a == "-m" || a == "--model") modelPath = need("--model");
+        else if (a == "-p" || a == "--prompt") prompt = need("--prompt");
+        else if (a == "-n" || a == "--max-tokens") maxTokens = atoi(need("--max-tokens").c_str());
+        else if (a == "--temp") temp = (float)atof(need("--temp").c_str());
+        else if (a == "--top-k") topK = atoi(need("--top-k").c_str());
+        else if (a == "--top-p") topP = (float)atof(need("--top-p").c_str());
+        else if (a == "--threads") threads = atoi(need("--threads").c_str());
+        else if (a == "--ctx") maxCtx = atoi(need("--ctx").c_str());
+        else if (a == "--seed") seed = (uint64_t)strtoull(need("--seed").c_str(), nullptr, 10);
+        else if (a == "--raw") rawMode = true;
+        else if (a == "--system") { systemOverride = need("--system"); systemOverrideSet = true; }
+        else if (a == "--tokenize") tokenizeMode = true;
+        else if (a == "--selftest") selfTestMode = true;
+        else if (a == "-h" || a == "--help") {
+            usage();
+            return 0;
+        } else if (!a.empty() && a[0] != '-') {
+            prompt = a; // 位置参数当 prompt
+        } else {
+            fprintf(stderr, "未知参数: %s\n", a.c_str());
+            usage();
+            return 1;
+        }
+    }
+    if (selfTestMode) return kernelSelfTest();
+    if (modelPath.empty() || (prompt.empty() && !tokenizeMode)) {
+        usage();
+        return 1;
+    }
+
+    try {
+        FrostMolModel model;
+        auto t0 = std::chrono::steady_clock::now();
+        model.load(modelPath, threads, maxCtx);
+        auto t1 = std::chrono::steady_clock::now();
+        const ModelConfig& cfg = model.cfg();
+        fprintf(stderr,
+                "[load] %.2fs threads=%d simd=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nFfn=%d headDim=%d ctx=%d tied=%d\n",
+                std::chrono::duration<double>(t1 - t0).count(), model.threadCount(),
+                kernels::avx2Enabled() ? "avx2" : "scalar", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
+                cfg.nHead, cfg.nHeadKv, cfg.nFfn, cfg.headDim, cfg.nCtx, cfg.tieWordEmbeddings ? 1 : 0);
+
+        const Tokenizer& tok = model.tok();
+
+        if (tokenizeMode) {
+            std::vector<int> ids = tok.encode(prompt);
+            printf("tokens: %zu\n", ids.size());
+            for (int id : ids) {
+                std::string piece = tok.decode({id}, false);
+                std::string raw = tok.rawToken(id);
+                std::string hex;
+                for (unsigned char c : raw) {
+                    char b[4];
+                    snprintf(b, sizeof(b), "%02X ", c);
+                    hex += b;
+                }
+                printf("  %6d  [%s]  rawHex=%s%s\n", id, escapeVisible(piece).c_str(), hex.c_str(),
+                       tok.isSpecialId(id) ? "  (special)" : "");
+            }
+            std::string back = tok.decode(ids, false);
+            printf("roundtrip: %s\n", back == prompt ? "OK" : "MISMATCH");
+            return back == prompt ? 0 : 2;
+        }
+
+        // 组装输入：默认 ChatML 模板（与自研模型 SFT 一致）
+        std::string full = prompt;
+        if (!rawMode && tok.imStartId >= 0 && tok.imEndId >= 0) {
+            full.clear();
+            if (systemOverrideSet) {
+                full += "<|im_start|>system\n" + systemOverride + "<|im_end|>\n";
+            }
+            full += "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
+        }
+        std::vector<int> ids = tok.encode(full);
+        if (ids.empty()) {
+            fprintf(stderr, "分词结果为空\n");
+            return 1;
+        }
+        if ((int)ids.size() >= cfg.nCtx) {
+            fprintf(stderr, "输入过长: %zu tokens >= ctx %d，请增大 --ctx\n", ids.size(), cfg.nCtx);
+            return 1;
+        }
+
+        model.reset();
+        auto tg0 = std::chrono::steady_clock::now();
+        const std::vector<float>* logits = nullptr;
+        int pos = 0;
+        for (int id : ids) {
+            logits = &model.forward(id, pos);
+            pos++;
+        }
+        auto tgPre = std::chrono::steady_clock::now();
+        if (fprintf(stderr, "[prompt] %zu tokens encoded\n", ids.size()) < 0) return 1;
+
+        std::mt19937_64 rng(seed);
+        const int stopEnd = (!rawMode) ? tok.imEndId : -1;
+        int gen = 0;
+        for (int n = 0; n < maxTokens && pos < cfg.nCtx; n++) {
+            int nextId = sampleToken(*logits, temp, topK, topP, rng);
+            if (nextId == stopEnd || nextId == tok.eotId) break;
+            if (!tok.isSpecialId(nextId)) {
+                std::string piece = tok.decode({nextId}, true);
+                fwrite(piece.data(), 1, piece.size(), stdout);
+                fflush(stdout);
+            }
+            gen++;
+            logits = &model.forward(nextId, pos);
+            pos++;
+        }
+        printf("\n");
+        auto tg1 = std::chrono::steady_clock::now();
+        double preSec = std::chrono::duration<double>(tgPre - tg0).count();
+        double decSec = std::chrono::duration<double>(tg1 - tgPre).count();
+        double sec = std::chrono::duration<double>(tg1 - tg0).count();
+        fprintf(stderr, "[gen] prompt=%zu prefill=%.2fs gen=%d decode=%.2fs %.2f tok/s total=%.2fs\n",
+                ids.size(), preSec, gen, decSec, decSec > 0 ? (double)gen / decSec : 0.0, sec);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "错误: %s\n", e.what());
+        return 1;
+    }
+}

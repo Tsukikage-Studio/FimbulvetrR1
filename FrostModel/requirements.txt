@@ -1,0 +1,5 @@
+# torch 需按 CUDA 版本单独安装（Blackwell sm_120 必须 cu128）：
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+tokenizers>=0.20
+numpy>=1.26
+pyarrow>=15

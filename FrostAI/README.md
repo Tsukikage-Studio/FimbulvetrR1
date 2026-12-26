@@ -1,0 +1,153 @@
+# FrostAI
+
+自研大模型 FrostMol 的本地 CPU 推理引擎（纯 C++20，零第三方依赖）。
+
+- **模型**：`FrostModel/` 预训练 + SFT → `exportGguf.py` 导出 GGUF → 本引擎加载推理，权重 / 分词器 / 数据 / 评测全部自研。当前技术版本号 **FrostModel-F0.1-114M**（随 GGUF 元数据键 `frostmol.version` 落盘；训练侧详情见 [`../FrostModel/README.md`](../FrostModel/README.md)）。
+- **引擎**：从零实现，无外部推理框架依赖；模型结构声明完全来自 GGUF 元数据。
+
+## 状态
+
+| 项 | 状态 |
+|---|---|
+| GGUF v3 解析、稠密 Transformer 前向（GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm） | 🟢 已跑通 |
+| Q8_0 / Q4_0 / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6） |
+| `frostai_core` 静态库拆分 + `frostai.h` 纯 C ABI | 🟡 库已随 Release 构建产出，C ABI 宿主嵌入自验待做 |
+| 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
+| prefix KV cache / 批量 prefill / Q4_0 导出器 | 🔴 P1 规划 |
+
+## 构建
+
+```bash
+cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake --build build --config Release
+```
+
+产物：`build/Release/frostai.exe`（CLI）与 `build/Release/frostai_core.lib`（静态库）。
+
+引擎逻辑全部收在 `frostai_core`，对外稳定边界是纯 C ABI 头 `src/frostai.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FROSTAI_NO_AVX2=1` 可强制标量做 A/B。
+
+架构约定、语言边界与 P0/P1/P2 里程碑见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+
+## 用法（CLI）
+
+```bash
+# 单轮对话（按 GGUF 内嵌 chat_template 组装；自研模型为 ChatML）
+frostai.exe -m export\frostmol-110m-sft-q8_0.gguf -p "你好" -n 128 --temp 0.7
+
+# 自定义 system 提示
+frostai.exe -m <model.gguf> -p "你好" --system "You are a helpful assistant."
+
+# 贪心解码（确定性）
+frostai.exe -m <model.gguf> -p "你好" --temp 0
+
+# 只分词 + 往返校验
+frostai.exe -m <model.gguf> --tokenize -p "你好，世界"
+
+# 纯续写（不套模板）
+frostai.exe -m <model.gguf> -p "Once upon a time" --raw
+
+# 内核数值自检（AVX2 vs 标量，无需模型）
+frostai.exe --selftest
+```
+
+| 参数 | 说明 | 默认 |
+|---|---|---|
+| `-m, --model` | GGUF 模型路径 | 必填 |
+| `-p, --prompt` | 提示词 | - |
+| `-n, --max-tokens` | 最多生成 token 数 | 128 |
+| `--temp` | 采样温度，0=贪心 | 0.7 |
+| `--top-k` / `--top-p` | 截断采样 | 40 / 0.9 |
+| `--threads` | CPU 线程数 | 硬件并发（上限 16） |
+| `--ctx` | 上下文长度上限 | 2048 |
+| `--seed` | 随机种子 | 42 |
+| `--raw` | 不套 ChatML 模板 | off |
+| `--system` | 覆盖 ChatML system 提示 | 按模板自动 |
+| `--tokenize` | 分词调试 | off |
+| `--selftest` | SIMD/标量内核数值对比 | off |
+
+## 用法（C ABI，宿主嵌入）
+
+```c
+#include "frostai.h"
+#include <stdio.h>
+
+int main(void) {
+    char err[256];
+    FaContext* ctx = faCreate("export/frostmol-110m-sft-q8_0.gguf", 16, 2048, err, sizeof err);
+    if (!ctx) { fprintf(stderr, "load failed: %s\n", err); return 1; }
+
+    int ids[256];
+    int n = faEncode(ctx, "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n", 1, ids, 256);
+    if (n <= 0 || n > 256) { faDestroy(ctx); return 1; }
+
+    const float* logits = NULL;
+    for (int i = 0; i < n; i++) logits = faForward(ctx, ids[i], i);
+
+    int best = 0;
+    for (int i = 1; i < faVocabSize(ctx); i++) if (logits[i] > logits[best]) best = i;
+
+    char out[256];
+    int len = faDecode(ctx, &best, 1, 1, out, (int)sizeof out);
+    if (len > 0) printf("%s\n", out);
+
+    faReset(ctx);   /* 清空 KV cache，开新会话 */
+    faDestroy(ctx);
+    return 0;
+}
+```
+
+链接方式：include `src/frostai.h`，链 `frostai_core.lib`。约定：`faCreate` 失败返回 `NULL` 并写错误串；logits 指针在下一次 `faForward` / `faReset` / `faDestroy` 前有效；线程数、词表大小用 `faThreadCount` / `faVocabSize` 查询，不要写死。
+
+## 正确性要点
+
+- 预分词与 `FrostModel/src/tok.py` 训练期分支**同一套规则**（3025 条样例 0 不一致对拍）：`(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`。
+- 模型版本号：训练侧导出 GGUF 时写入 `frostmol.version`（当前 `FrostModel-F0.1-114M`）；`gguf.cpp` 对未知 KV 泛化收录、按需查询，新增键对引擎零影响，旧 GGUF 不含该键也正常加载。
+- ChatML 模板：自研 SFT 用 ChatML；CLI 按 GGUF 内嵌 `chat_template` 特征组装，`--system` 可覆盖。
+- 每头 Q/K RMSNorm（`attn_q_norm` / `attn_k_norm`）：检测到张量即加载；配置声明需要而权重缺失时直接报错，不静默算错。
+- 校验 `token_embd` / `output.weight` 维度；去掉每步多余的 logits 清零。
+- Q4_0：`quant.h` / `kernelsAvx2.cpp` 内核已实现并有自检；`exportGguf.py` 目前只导出 `f32 / f16 / q8_0`，Q4_0 导出待 P1 补。
+
+## 性能
+
+**引擎标定**（外部公开 0.5B 权重 Q8_0，**仅标定引擎上限、非自研权重**，i7-12700KF，16 GB，16 线程）：
+
+| 项目 | 优化前（标量 + 条件变量池） | 现在（AVX2 + 自旋池） |
+|---|---|---|
+| 解码吞吐（每 token 前向） | ≈ 39 tok/s | ≈ 64 tok/s |
+| 每 token 延迟 | ≈ 26 ms | ≈ 16 ms |
+| 37 token prompt 预填充 | ≈ 0.9 s（逐 token） | ≈ 0.60 s |
+| 内核数值自检 | - | AVX2 与标量最大差 4.3e-6 |
+
+每 token 读约 525 MB 权重（24 层 + 151,936×896 的 lm_head，Q8_0），64 tok/s 对应约 33.6 GB/s，已接近双通道内存带宽上限（约 97%），属带宽受限。`--threads` 10~12 略优于 16（64~65 tok/s），默认保持上限 16。
+
+**自研模型预期**（按带宽方程推导，待权重训出后实测替换）：
+
+| 模型 | 每 token 权重字节 | Q8_0 预期 | Q4_0 预期 |
+|---|---|---|---|
+| 114M（12 层 / 768 / 12 头 / 4 KV / FFN 2560） | ≈ 121 MB | ≈ 220–260 tok/s | ≈ 400–480 tok/s |
+| 300M 深瘦（32 层 / 768 / 12 头 / 4 KV / FFN 3072） | ≈ 319 MB | ≈ 105 tok/s | ≈ 180 tok/s |
+
+## 代码结构
+
+| 文件 | 职责 |
+|---|---|
+| `src/gguf.h/.cpp` | GGUF v3 解析：元数据 KV、张量信息表、数据区定位 |
+| `src/quant.h` | Q8_0 / Q4_0 / F16 / F32 标量点积与反量化（fp16→fp32 位运算），`ggmlDotRow` 分派 |
+| `src/kernels.h/.cpp` | 运行期 AVX2+FMA+F16C 检测与分派、向量点积/加权累加 |
+| `src/kernelsAvx2.cpp` | AVX2 内核：Q8_0 / Q4_0 / F16 / F32 行点积与注意力向量运算（`/arch:AVX2` 单独编译） |
+| `src/parallel.h` | 自旋优先的持久线程池：原子任务队列动态分块，主线程参与 |
+| `src/tokenizer.h/.cpp` | 字节级 BPE：GPT-2 字节映射、预分词、merge 查表、特殊 token、chat_template |
+| `src/model.h/.cpp` | 前向：Embedding / RMSNorm / RoPE（预计算 cos/sin 表）/ GQA Attention / KV cache / SwiGLU / lm_head；可选 QK-RMSNorm |
+| `src/frostai.h/.cpp` | 稳定 C ABI：`FaContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
+| `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、内核自检 |
+
+## 限制
+
+- 架构：稠密 Transformer（GQA + RoPE + SwiGLU），支持可选 per-head Q/K RMSNorm；形状与规模参数全部从 GGUF 元数据读取。
+- 量化：权重格式只支持 F32 / F16 / Q8_0 / Q4_0；不支持 K-quant（Q4_K 等登记了块大小但无点积内核）。
+- 无批量预填充（prompt 逐 token 前向）；无 prefix KV cache；无 GPU 后端。
+- `main.cpp` 暂仍直接调内部模型类，尚未改为经 `frostai.h` 调用（P1 合并处理）。
+
+## 里程碑
+
+P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 导出、`/W4` + ASan）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
