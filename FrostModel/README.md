@@ -98,7 +98,7 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --gameRepeat 3`
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --resume checkpoints/latest.pt` 断点续训
-- `exportGguf.py --quant f16|q8_0|f32`（Q8_0 权重约 115MB，F16 约 220MB）
+- `exportGguf.py --quant f32|f16|q4_0|q8_0`（Q8_0 权重约 115MB，Q4_0 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
 - `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
 

@@ -1,12 +1,24 @@
 ﻿cmake_minimum_required(VERSION 3.20)
-project(Fimbulvetr CXX)
+project(Fimbulvetr C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# P1 工程化选项：/W4 默认开启；ASan 只影响 Debug 配置（Release 吞吐不受影响）
+option(FIMBULVETR_W4 "MSVC /W4 warning level" ON)
+option(FIMBULVETR_ASAN "AddressSanitizer (MSVC, Debug config only)" OFF)
+
 if(MSVC)
-    add_compile_options(/utf-8 /W3)
+    add_compile_options(/utf-8)
+    # A/B 开关按设计使用 getenv（只读、启动期/每请求读取），/W4 下 C4996 属噪音
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    add_compile_options($<IF:$<BOOL:${FIMBULVETR_W4}>,/W4,/W3>)
+    if(FIMBULVETR_ASAN)
+        # cl 端插桩 + link 端推断 ASan 运行库；运行时需要 clang_rt.asan*.dll 在 PATH
+        add_compile_options($<$<CONFIG:Debug>:/fsanitize=address>)
+        add_link_options($<$<CONFIG:Debug>:/INFERASANLIBS> $<$<CONFIG:Debug>:/INCREMENTAL:NO>)
+    endif()
 else()
     add_compile_options(-O2 -Wall -Wextra)
 endif()
@@ -26,9 +38,14 @@ target_include_directories(fimbulvetr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 add_executable(fimbulvetr src/main.cpp)
 target_link_libraries(fimbulvetr PRIVATE fimbulvetr_core)
 
+# C ABI 宿主嵌入自验：纯 C 编译（证明头文件真正 C 兼容），链静态库即完整宿主
+add_executable(host_selftest examples/hostSelftest.c)
+target_link_libraries(host_selftest PRIVATE fimbulvetr_core)
+
 if(MSVC)
     target_compile_options(fimbulvetr_core PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(fimbulvetr PRIVATE $<$<CONFIG:Release>:/O2>)
+    target_compile_options(host_selftest PRIVATE $<$<CONFIG:Release>:/O2>)
     # AVX2 内核单独编译单元；运行期检测不通过时不会调用
     set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 else()

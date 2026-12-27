@@ -13,9 +13,17 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
-from src.ggufWriter import GGML_F16, GGML_F32, GGML_Q8_0, GgufWriter, f16Bytes, f32Bytes, q8_0Bytes
+from src.ggufWriter import GGML_F16, GGML_F32, GGML_Q4_0, GGML_Q8_0, GgufWriter, f16Bytes, f32Bytes, q4_0Bytes, q8_0Bytes
 
-FILE_TYPE = {"f32": 0, "f16": 1, "q8_0": 7}
+# general.file_type 的 GGML_FTYPE 约定值
+FILE_TYPE = {"f32": 0, "f16": 1, "q4_0": 2, "q8_0": 7}
+# 量化名 -> (GGML 类型常量, 张量序列化函数)
+QUANT_BACKEND = {
+    "f32": (GGML_F32, f32Bytes),
+    "f16": (GGML_F16, f16Bytes),
+    "q4_0": (GGML_Q4_0, q4_0Bytes),
+    "q8_0": (GGML_Q8_0, q8_0Bytes),
+}
 
 # 模型技术版本号：F0.1 = 第 0 代第 1 版（管线验证版），114M = 实际参数量级
 MODEL_VERSION = "FrostModel-F0.1-114M"
@@ -26,7 +34,7 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--tokenizer", default="data/tokenizer/tokenizer.json")
     ap.add_argument("--out", default="export/frostmol-114m-f16.gguf")
-    ap.add_argument("--quant", choices=["f32", "f16", "q8_0"], default="f16")
+    ap.add_argument("--quant", choices=["f32", "f16", "q4_0", "q8_0"], default="f16")
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
@@ -73,12 +81,8 @@ def main():
     def add2D(name, tensor, dims):
         # tensor 形状 [out, in]，dims 传 [in, out]（GGUF 的 ne0 是输入维）
         arr = tensor.detach().float().numpy()
-        if args.quant == "f32":
-            w.addTensor(name, f32Bytes(arr), dims, GGML_F32)
-        elif args.quant == "f16":
-            w.addTensor(name, f16Bytes(arr), dims, GGML_F16)
-        else:
-            w.addTensor(name, q8_0Bytes(arr), dims, GGML_Q8_0)
+        ggmlType, packFn = QUANT_BACKEND[args.quant]
+        w.addTensor(name, packFn(arr), dims, ggmlType)
 
     def add1D(name, tensor, n):
         w.addTensor(name, f32Bytes(tensor.detach().float().numpy()), [n], GGML_F32)

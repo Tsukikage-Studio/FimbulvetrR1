@@ -11,6 +11,7 @@ import numpy as np
 
 GGML_F32 = 0
 GGML_F16 = 1
+GGML_Q4_0 = 2
 GGML_Q8_0 = 8
 
 KV_U32 = 4
@@ -122,4 +123,26 @@ def q8_0Bytes(arr: np.ndarray) -> bytes:
     out = np.empty((rows, cols // 32, 34), dtype=np.uint8)
     out[:, :, :2] = d.view(np.uint8).reshape(rows, cols // 32, 2)
     out[:, :, 2:] = q.view(np.uint8).reshape(rows, cols // 32, 32)
+    return out.tobytes()
+
+
+def q4_0Bytes(arr: np.ndarray) -> bytes:
+    """arr: [rows, cols] float；cols 必须为 32 的倍数。
+    块格式 = fp16 d + 16 字节打包 nibble（与 Fimbulvetr quant.h 逐位对齐）：
+    字节 j 的低 4 位 = 元素 j，高 4 位 = 元素 j+16；
+    反量化值 = d * (nibble - 8)，量化值域 [-8, 7]，d 取 amax/7（正值约定）。"""
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    rows, cols = a.shape
+    if cols % 32 != 0:
+        raise ValueError("Q4_0 要求列数 %% 32 == 0，当前 %d" % cols)
+    blocks = a.reshape(rows, cols // 32, 32)
+    amax = np.abs(blocks).max(axis=-1)  # [rows, nb]
+    d = (amax / 7.0).astype(np.float16)
+    d32 = d.astype(np.float32)
+    inv = np.where(d32 > 0, 1.0 / np.where(d32 > 0, d32, 1.0), 0.0)
+    q = np.rint(blocks * inv[:, :, None]).clip(-8, 7).astype(np.int8)
+    nib = (q + 8).astype(np.uint8)  # [0, 15]
+    out = np.empty((rows, cols // 32, 18), dtype=np.uint8)
+    out[:, :, :2] = d.view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 2:] = nib[:, :, :16] | (nib[:, :, 16:] << 4)
     return out.tobytes()
