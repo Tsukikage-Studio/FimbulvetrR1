@@ -1,5 +1,7 @@
 # Fimbulvetr（芬布尔之冬）
 
+简体中文 | [English](README.en.md)
+
 > 名字取自北欧神话 **Fimbulvetr（芬布尔之冬）**：诸神黄昏降临前先冻住整个世界的严冬。`fimbulvetr.exe` 可简称 `fimbul`。
 
 自研大模型 FrostMol 的本地 CPU 推理引擎（纯 C++20，零第三方依赖）。

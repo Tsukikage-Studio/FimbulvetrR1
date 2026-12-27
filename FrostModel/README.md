@@ -1,5 +1,7 @@
 # FrostModel — FrostMol-110M 最小自研模型训练侧
 
+简体中文 | [English](README.en.md)
+
 > 技术版本号：**FrostModel-F0.1-114M**（F0.1 = 管线验证版；114M = 实际参数量级。随 GGUF 元数据键 `frostmol.version` 导出）
 > 演进规划：[docs/roadmap.html](docs/roadmap.html) — 从技术自证到生产力助手的分阶段路线图（网页版）
 

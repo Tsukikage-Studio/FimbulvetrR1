@@ -1,5 +1,7 @@
 # FrostMol 模型许可协议
 
+简体中文 | [English](MODEL_LICENSE.en.md)
+
 版本：v1.0（2026-12-27）
 
 适用对象：FrostMol 系列模型权重（预训练 / SFT checkpoint、GGUF / HF 导出及其派生权重）与配套分词器。

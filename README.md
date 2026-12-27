@@ -1,5 +1,7 @@
 # Fimbulvetr
 
+简体中文 | [English](README.en.md)
+
 > 名字取自北欧神话 **Fimbulvetr（芬布尔之冬）**：诸神黄昏降临前先冻住整个世界的严冬。
 > 人格名 **霜月（Shimotsuki）** 来自 CLI 聊天模式下 AI 的默认显示名，可用 `--name` 覆盖。
 

@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FrostModel × Fimbulvetr — Productivity Assistant Roadmap</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg-card: #111a2c;
+    --bg-card2: #16223a;
+    --border: #24344f;
+    --text: #dbe6f5;
+    --text-dim: #8fa3bf;
+    --accent: #4fb3ff;
+    --accent2: #7ee0d2;
+    --warn: #ffcf6e;
+    --good: #6fe08e;
+    --bad: #ff8a8a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: linear-gradient(180deg, #0b1220 0%, #0d1626 100%);
+    color: var(--text);
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.7;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 40px 24px 80px; }
+  header { margin-bottom: 36px; }
+  h1 {
+    font-size: 30px; margin: 0 0 8px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--text-dim); font-size: 14px; }
+  .verchip {
+    display: inline-block; margin-top: 12px; padding: 4px 14px;
+    border: 1px solid var(--border); border-radius: 999px;
+    background: var(--bg-card); color: var(--accent2); font-size: 13px;
+  }
+  h2 {
+    font-size: 21px; margin: 44px 0 14px; padding-left: 12px;
+    border-left: 4px solid var(--accent);
+  }
+  h3 { font-size: 17px; margin: 22px 0 10px; color: var(--accent2); }
+  p, li { font-size: 15px; }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px 24px; margin: 14px 0;
+  }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+  th, td { padding: 10px 12px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: var(--bg-card2); color: var(--accent); font-weight: 600; white-space: nowrap; }
+  tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  code {
+    background: var(--bg-card2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 1px 7px; font-size: 13px;
+    font-family: Consolas, "Courier New", monospace; color: var(--accent2);
+  }
+  pre {
+    background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.6;
+  }
+  pre code { background: none; border: none; padding: 0; color: var(--text); }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; margin-right: 6px; white-space: nowrap; }
+  .tag.now { background: rgba(79,179,255,.15); color: var(--accent); border: 1px solid rgba(79,179,255,.4); }
+  .tag.rec { background: rgba(111,224,142,.12); color: var(--good); border: 1px solid rgba(111,224,142,.4); }
+  .tag.far { background: rgba(255,207,110,.1); color: var(--warn); border: 1px solid rgba(255,207,110,.35); }
+  .tag.must { background: rgba(255,138,138,.1); color: var(--bad); border: 1px solid rgba(255,138,138,.35); }
+  .stat { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0; }
+  .stat .item {
+    flex: 1 1 220px; background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 18px;
+  }
+  .stat .item b { display: block; font-size: 20px; color: var(--accent2); margin-bottom: 2px; }
+  .stat .item span { color: var(--text-dim); font-size: 13px; }
+  .bar { display: flex; height: 34px; border-radius: 8px; overflow: hidden; margin: 14px 0 6px; border: 1px solid var(--border); }
+  .bar div { display: flex; align-items: center; justify-content: center; font-size: 13px; color: #0b1220; font-weight: 600; }
+  .bar .d1 { flex: 7; background: linear-gradient(90deg, #4fb3ff, #6fc4ff); }
+  .bar .d2 { flex: 2; background: linear-gradient(90deg, #7ee0d2, #a5ecdf); }
+  .bar .d3 { flex: 1; background: linear-gradient(90deg, #ffcf6e, #ffe0a0); }
+  .legend { color: var(--text-dim); font-size: 13px; margin-bottom: 20px; }
+  .footer { margin-top: 60px; color: var(--text-dim); font-size: 12px; border-top: 1px solid var(--border); padding-top: 16px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  ul { margin: 8px 0; padding-left: 22px; }
+  li { margin: 5px 0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>FrostModel × Fimbulvetr — Productivity Assistant Roadmap</h1>
+  <div class="sub">Training side (FrostModel) and inference side (Fimbulvetr), all in-house · from technical proof to productivity assistant · <a href="roadmap.html">简体中文</a></div>
+  <div class="verchip">Current version: FrostModel-F0.1-114M (GGUF key frostmol.version)</div>
+</header>
+
+<div class="stat">
+  <div class="item"><b>🟢 Working</b><span>Pre-tokenization cross-check: 3,025 samples, 0 mismatches · kernel self-test AVX2 4.3e-6 · engine loads GGUF</span></div>
+  <div class="item"><b>0.96B tokens</b><span>Current token data (3 cci2 shards, expandable to 8 shards ≈ 2.2B)</span></div>
+  <div class="item"><b>32k BPE</b><span>In-house tokenizer trained (Chinese + code + game corpus)</span></div>
+  <div class="item"><b>220–260 tok/s</b><span>Projected 114M Q8_0 on-device decode (bandwidth equation; to be measured)</span></div>
+</div>
+
+<h2>1. Core Diagnosis: Where the Gap Is</h2>
+<div class="bar">
+  <div class="d1">Data 70%</div>
+  <div class="d2">Scale 20%</div>
+  <div class="d3">Architecture 10%</div>
+</div>
+<div class="legend">The gap to a productivity assistant: scale, quality, and diversity of instruction/pretraining data are the main battlefield; parameter scale comes next; architecture (LLaMA-style + GQA + SwiGLU) has long converged and is not the bottleneck. The existing FrostModel pipeline and Fimbulvetr engine skeleton are already adequate — the path is to <b>scale up</b>, not start over.</div>
+
+<h2>2. Phased Plan Overview</h2>
+<table>
+  <tr><th>Stage</th><th>Version</th><th>Model spec</th><th>Training budget</th><th>Hardware / Duration</th><th>Capability ceiling</th></tr>
+  <tr>
+    <td><span class="tag now">Current F0.1</span></td>
+    <td>FrostModel-F0.1-114M</td>
+    <td>12 layers · d=768 · 12 heads (KV 4) · FFN 2560</td>
+    <td>~1B tokens</td>
+    <td>Single 5060 Ti 16G · 4–5 hours</td>
+    <td>Sentence-level chat · game QA · pipeline validation</td>
+  </tr>
+  <tr>
+    <td><span class="tag far">Stage ①</span></td>
+    <td>F0.2-500M</td>
+    <td>24 layers · d=1024 · 12 heads (KV 4) · FFN 2816</td>
+    <td>10–20B tokens</td>
+    <td>Single card · 2–4 weeks continuous</td>
+    <td>Simple dialogue + basic code completion, <b>still not productivity-grade</b></td>
+  </tr>
+  <tr>
+    <td><span class="tag rec">Recommended main track</span></td>
+    <td>F0.3-1.5B</td>
+    <td>Open base model (e.g. Qwen2.5-1.5B base) continued pretraining + full SFT</td>
+    <td>20–50B tokens (domain-targeted)</td>
+    <td>LoRA / 8-bit optimizer · feasible on a 16G card</td>
+    <td><b>Minimum bar for a productivity assistant</b></td>
+  </tr>
+  <tr>
+    <td><span class="tag must">Long-term</span></td>
+    <td>F1.0-7B</td>
+    <td>32 layers · d=4096 · 32 heads (KV 8)</td>
+    <td>100B+ tokens</td>
+    <td><span class="tag must">Must rent cloud GPUs</span> 8×A100 class · tens of thousands of CNY and up</td>
+    <td>Comparable to mainstream small assistants</td>
+  </tr>
+</table>
+
+<h2>3. FrostModel (Training Side): Stage-by-Stage Change List</h2>
+
+<div class="card">
+<h3>Stage ① F0.2-500M — Pure in-house scaling, verify the pipeline scales</h3>
+<ul>
+  <li><code>src/model.py</code>: only change the <code>ModelConfig</code> spec (24 layers / d=1024 / FFN 2816), <code>ctxLen</code> 2048→4096, <code>ropeTheta</code> 10000→100000. Architecture unchanged (standard LLaMA-style).</li>
+  <li><code>train.py</code>: add <code>torch.compile</code> + SDPA (flash attention); 0.5B full AdamW peaks around ~14G VRAM, feasible with micro-batching; expected throughput 10–20k tok/s.</li>
+  <li><b>Data recipe is the big piece</b>: add code corpora to <code>downloadData.py</code> (the-stack-dedup samples, open-source repo code, 20–30% share) + more general Chinese shards.</li>
+  <li><code>prepareData.py</code>: add <b>dedup / quality filtering</b> (MinHash dedup + rule-based filtering) up front. 1B clean data &gt; 3B dirty data.</li>
+  <li><code>sft.py</code>: expand instruction data to 200–500k pairs, multi-task mix (dialogue / code / summarization / rewriting); batch-distill QA pairs from the in-house corpus with a larger model.</li>
+  <li><b>Positioning</b>: prove the pipeline scales + provide 0.5B-class test weights for Fimbulvetr; not the productivity endpoint.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Stage ② F0.3-1.5B — The realistic productivity path (recommended)</h3>
+<ul>
+  <li>Shift in approach: <b>do not pretrain 1.5B from scratch</b> (16G card cannot hold full-parameter AdamW, and training from scratch is uneconomical); take an open base model for <b>continued pretraining + full SFT</b>.</li>
+  <li>Continued pretraining: in-house domain corpus (games, code) + general Chinese, LoRA or 8-bit optimizer, runnable on a 16G card.</li>
+  <li>SFT: reuse <code>sft.py</code> directly, focusing on instruction data quality and coverage.</li>
+  <li><code>exportGguf.py</code>: adapt GGUF export for the base architecture (different tensor naming); add the corresponding architecture tag on the Fimbulvetr side — the engine already supports “structure declarations come entirely from GGUF”, so the change is cheap.</li>
+  <li><b>In-house narrative stays coherent</b>: data pipeline + tokenizer + training code + inference engine all in-house; the base model is just the foundation.</li>
+</ul>
+</div>
+
+<div class="card">
+<h3>Stage ③ F1.0-7B — Truly in-house from scratch</h3>
+<ul>
+  <li>Only realistic with rented multi-GPU (8×A100 class, tens of thousands of CNY and up).</li>
+  <li>Before that, Stage ② results are enough to support product demos and fundraising narratives.</li>
+</ul>
+</div>
+
+<h2>4. Fimbulvetr (Inference Side): Gaps to Close for a Productivity Experience</h2>
+<table>
+  <tr><th>Capability</th><th>Status</th><th>Why it matters</th></tr>
+  <tr><td>Batched prefill + prefix KV cache</td><td>P1 planned</td><td>Multi-turn chat avoids recomputing the prompt; first-token latency seconds→milliseconds. <b>The dividing line between “assistant experience” and “toy”</b></td></tr>
+  <tr><td>Context 4096+</td><td>Mostly automatic</td><td><code>--ctx</code> and the precomputed RoPE table follow GGUF metadata</td></tr>
+  <tr><td>Q4_0 exporter (FrostModel side)</td><td>P1</td><td>0.5B-class Q4_0 → CPU decode ~100–180 tok/s, much better usability</td></tr>
+  <tr><td>tool-call format parsing / streaming JSON</td><td>As needed</td><td>Needed when integrating external tools (retrieval, code execution)</td></tr>
+</table>
+
+<h2>5. Two Zero-Cost First Moves</h2>
+<div class="card">
+<ul>
+  <li><b>Instruction data repository</b>: expand <code>sft.py</code>'s data source from a single alpaca CSV into a multi-task data repository — doable on a single card and reusable at any later scale.</li>
+  <li><b>Data dedup pipeline</b>: add MinHash dedup and quality filtering to <code>prepareData.py</code> — likewise zero GPU cost and compounds over time.</li>
+</ul>
+</div>
+
+<h2>6. Capability Boundaries (F0.1-114M Realistic Level)</h2>
+<table>
+  <tr><th>Task</th><th>Capable?</th><th>Notes</th></tr>
+  <tr><td>Short Chinese dialogue / chitchat</td><td>✅</td><td>ChatML format, streaming output, on-device 220–260 tok/s</td></tr>
+  <tr><td>Simple game-guide domain QA</td><td>✅</td><td>12% game-domain corpus, repeated 3 rounds</td></tr>
+  <tr><td>Writing code</td><td>❌</td><td>Reference: Qwen2.5-Coder-0.5B (5× parameters, trillion-token dedicated training) only barely completes code</td></tr>
+  <tr><td>Writing documents</td><td>❌</td><td>Context is only 2048 tokens (~1,500 Chinese characters); hallucination + repetition amplify on long texts</td></tr>
+  <tr><td>Reliable factual QA</td><td>❌</td><td>Expected loss 2.6–3.2: forms sentences but not guaranteed factually correct (pure technical proof demo level)</td></tr>
+</table>
+
+<div class="footer">
+  FrostModel-F0.1-114M · Training side: <a href="../README.en.md">FrostModel/README.en.md</a> · Inference side: <a href="../../Fimbulvetr/README.en.md">Fimbulvetr/README.en.md</a><br>
+  Concrete ModelConfig parameters for each stage take <code>src/model.py</code> as the single source of truth; this document is a roadmap plan, measured data will be filled in after training.
+</div>
+
+</div>
+</body>
+</html>
