@@ -105,3 +105,8 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - 训练日志里的 `val loss`：0.5B 量级的小模型 2.2B tokens 后 loss 大致落在 2.6~3.2（32k 中文词表），生成能成句但不保证事实正确；这是「纯技术自证 demo」的预期水位。
 - 模型权重、token bin、data/raw 都在本目录下（`data/`、`checkpoints/`、`export/`），不入 P4，仅本地/演示使用。
 - 推理侧无需改动：Fimbulvetr 读 GGUF 的 `general.architecture=frostmol` 那套元数据，本导出器已按 `gguf.cpp` / `model.cpp` / `tokenizer.cpp` 逐字段对齐。
+
+## 许可证
+
+本项目采用 [MIT License](../LICENSE) 开源。
+Copyright (c) 2026 frost-zjy

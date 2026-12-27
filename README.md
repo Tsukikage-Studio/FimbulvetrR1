@@ -1,0 +1,78 @@
+# Fimbulvetr
+
+> 名字取自北欧神话 **Fimbulvetr（芬布尔之冬）**：诸神黄昏降临前先冻住整个世界的严冬。
+> 人格名 **霜月（Shimotsuki）** 来自 CLI 聊天模式下 AI 的默认显示名，可用 `--name` 覆盖。
+
+**FrostMol-110M 自研大模型全链路**：分词器 → 预训练 → SFT → GGUF 导出 → 本地 CPU 推理，全部在项目内实现，零外部推理框架依赖。
+
+## 仓库结构
+
+| 目录 | 内容 |
+|---|---|
+| [`Fimbulvetr/`](Fimbulvetr/README.md) | 本地 CPU 推理引擎（纯 C++20，零第三方依赖）。GGUF v3 解析、Q8_0/Q4_0/F16/F32 量化、AVX2 + 标量双内核、GQA + RoPE + KV cache、纯 C ABI（`fimbulvetr.h`）与多轮 CLI 对话 |
+| [`FrostModel/`](FrostModel/README.md) | 训练侧管线（Python / PyTorch）：自训 32k BPE 分词器、语料下载与编码、预训练、SFT、GGUF / HF 导出、评测（ppl / gen / lmeval） |
+
+技术版本号：**FrostModel-F0.1-114M**（写入 GGUF 元数据键 `frostmol.version`）。
+模型规格：~114M 参数，12 层 / d=768 / 12 头 / 4 KV 头 / FFN 2560 / 词表 32000 / 上下文 2048。
+
+## 快速开始
+
+### 1. 构建推理引擎
+
+```bash
+cd Fimbulvetr
+cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake --build build --config Release
+```
+
+产物：`build/Release/fimbulvetr.exe`（CLI）与 `build/Release/fimbulvetr_core.lib`（静态库）。
+
+### 2. 训练与导出（需要 NVIDIA GPU / CUDA）
+
+```bash
+cd FrostModel
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 数据 → 分词器 → token 编码（详见 FrostModel/README.md）
+.venv\Scripts\python.exe downloadData.py
+.venv\Scripts\python.exe trainTokenizer.py
+.venv\Scripts\python.exe prepareData.py
+
+# 预训练 → SFT → 导出 GGUF
+.venv\Scripts\python.exe train.py --targetTokens 300000000 --noCompile
+.venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt --noCompile
+.venv\Scripts\python.exe exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
+```
+
+> `--noCompile`：`torch.compile` 在 Windows 上需要社区版 `triton-windows`；没装 triton 时必须加该开关。
+
+### 3. 对话
+
+```bash
+# 多轮交互式对话（ChatML 模板）
+Fimbulvetr\build\Release\fimbulvetr.exe -m FrostModel\export\frostmol-110m-sft-q8_0.gguf --chat
+
+# 单轮
+Fimbulvetr\build\Release\fimbulvetr.exe -m FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "你好" -n 128 --temp 0.7
+
+# 内核数值自检（无需模型）
+Fimbulvetr\build\Release\fimbulvetr.exe --selftest
+```
+
+权重 / 数据 / checkpoint 等大文件不在仓库中，需按上面流程自行产出。
+
+## 进一步阅读
+
+- 推理引擎架构、参数与性能：[`Fimbulvetr/README.md`](Fimbulvetr/README.md) · [`Fimbulvetr/docs/推理架构定稿.md`](Fimbulvetr/docs/推理架构定稿.md)
+- 训练管线、显存与超参：[`FrostModel/README.md`](FrostModel/README.md)
+
+## 声明
+
+- 模型无安全对齐、无红队测试、无内容过滤，输出不应被当作权威结论；定位为研究、教学与自研全链路的技术演示。
+- 所有数据集均为 ModelScope 上的公开资源，按各自的发布条款使用；分发数据或导出权重前需复核数据许可。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE) 开源。
+Copyright (c) 2026 frost-zjy

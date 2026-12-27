@@ -153,3 +153,8 @@ int main(void) {
 ## 里程碑
 
 P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 导出、`/W4` + ASan）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+
+## 许可证
+
+本项目采用 [MIT License](../LICENSE) 开源。
+Copyright (c) 2026 frost-zjy
