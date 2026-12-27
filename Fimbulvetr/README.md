@@ -17,7 +17,8 @@
 | Q8_0 / Q4_0 / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6） |
 | `fimbulvetr_core` 静态库拆分 + `fimbulvetr.h` 纯 C ABI | 🟡 库已随 Release 构建产出，C ABI 宿主嵌入自验待做 |
 | 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
-| prefix KV cache / 批量 prefill / Q4_0 导出器 | 🔴 P1 规划 |
+| 批量 prefill（prompt 只算一次 lm_head）+ prefix KV cache（--chat 逐轮增量） | 🟢 已跑通（A/B 输出逐字一致） |
+| Q4_0 导出器 | 🔴 P1 规划 |
 
 ## 构建
 
@@ -145,16 +146,21 @@ int main(void) {
 | `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
 | `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、内核自检 |
 
+**自研 114M（Q8_0，i7-12700KF 16 线程，预训练 5k 步中途权重实测）**：
+
+- 解码 ≈ 130-145 tok/s；14 token prompt 冷启动 prefill ≈ 0.13 s
+- `--chat` prefix KV 增量：第 3 轮 prefill 113 tok 全量 0.63 s → 增量 18 tok 0.11 s（约 5.7x，随历史变长继续拉大）；`FIMBULVETR_NO_PREFIX_KV=1` 可关掉复用做 A/B，输出逐字一致
+
 ## 限制
 
 - 架构：稠密 Transformer（GQA + RoPE + SwiGLU），支持可选 per-head Q/K RMSNorm；形状与规模参数全部从 GGUF 元数据读取。
 - 量化：权重格式只支持 F32 / F16 / Q8_0 / Q4_0；不支持 K-quant（Q4_K 等登记了块大小但无点积内核）。
-- 无批量预填充（prompt 逐 token 前向）；无 prefix KV cache；无 GPU 后端。
+- prefill 为逐 token body 前向（不做批量 GEMM）；`--chat` 已支持 prefix KV 逐轮增量，`-p` 单轮每次冷启动；无 GPU 后端。
 - `main.cpp` 暂仍直接调内部模型类，尚未改为经 `fimbulvetr.h` 调用（P1 合并处理）。
 
 ## 里程碑
 
-P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 导出、`/W4` + ASan）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+P0（边界拆分 + C ABI）→ P1（~~prefix KV cache、批量 prefill~~ 已落地、Q4_0 导出、`/W4` + ASan）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
 
 ## 许可证
 
