@@ -15,12 +15,13 @@
 |---|---|
 | GGUF v3 解析、稠密 Transformer 前向（GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm） | 🟢 已跑通 |
 | Q8_0 / Q4_0 / Q4_K / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6，含 Q4_K 超块 256 值/144 字节） |
-| `fimbulvetr_core` 静态库拆分 + `fimbulvetr.h` 纯 C ABI | 🟢 库随 Release 构建产出；`examples/hostSelftest.c` 纯 C 宿主自验 PASS（全 ABI 函数 + 确定性重放，Q8_0/Q4_0 双量化） |
+| `fimbulvetr_core` 静态库拆分 + `fimbulvetr.h` 纯 C ABI | 🟢 库随 Release 构建产出；`examples/hostSelftest.c` 纯 C 宿主自验 PASS（全 ABI 函数 + 确定性重放，Q8_0/Q4_0/Q4_K 量化） |
 | 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
 | 批量 prefill（prompt 只算一次 lm_head）+ prefix KV cache（--chat 逐轮增量） | 🟢 已跑通（A/B 输出逐字一致） |
 | Q4_0 导出器（`exportGguf.py --quant q4_0`，与 quant.h 逐位对拍） | 🟢 已跑通 |
 | Q4_K 导出器（`exportGguf.py --quant q4_k`，ggml Q4_K_S，file_type 14） | 🟢 已跑通（约 63MB；标量/AVX2 自检通过，导出模型加载生成正常） |
 | mmap 只读映射权重加载（不拷贝整文件、按需分页、多进程共享页缓存） | 🟢 已跑通（`FIMBULVETR_NO_MMAP=1` 回退整文件读入，A/B 输出逐字一致） |
+| 性能回归基准（`bench/bench.py` + `bench/baseline.json`）与 GitHub Actions CI | 🟢 已跑通（tiny 夹具 Q8_0 4 线程 ≈366 tok/s，AVX2/标量 ≈1.97×；CI 构建 + 内核/宿主自检 + 基准） |
 
 ## 构建
 
@@ -34,6 +35,21 @@ cmake --build build --config Release
 引擎逻辑全部收在 `fimbulvetr_core`，对外稳定边界是纯 C ABI 头 `src/fimbulvetr.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FIMBULVETR_NO_AVX2=1` 可强制标量做 A/B。
 
 架构约定、语言边界与 P0/P1/P2 里程碑见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+
+## 性能回归基准（CI）
+
+`FrostModel/makeTestGguf.py` 生成确定性 tiny GGUF（12 层 / d=512 / FFN 1536 / ctx 320 / 字节级词表，约 38MB Q8_0），无需真实权重即可覆盖加载、全量化内核与前向；`bench/bench.py` 解析 CLI 的 `[load]` / `[gen]` 计时行输出 JSON 并做回归判定：
+
+```bash
+python ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+    --max-tokens 256 --threads 4 --baseline bench/baseline.json
+```
+
+- 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
+- 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%
+- 更新基线：加 `--save-baseline bench/baseline.json`
+- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 构建、`--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
 
 ## 用法（CLI）
 
@@ -148,6 +164,7 @@ int main(void) {
 | `src/model.h/.cpp` | 前向：Embedding / RMSNorm / RoPE（预计算 cos/sin 表）/ GQA Attention / KV cache / SwiGLU / lm_head；可选 QK-RMSNorm |
 | `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
 | `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、内核自检 |
+| `bench/bench.py` | 性能回归基准：解析 CLI 计时行，输出 JSON，支持 AVX2/标量 A/B 与基线阈值 |
 
 **自研 114M（Q8_0，i7-12700KF 16 线程，预训练 5k 步中途权重实测）**：
 
@@ -167,7 +184,7 @@ int main(void) {
 
 ## 里程碑
 
-P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 / Q4_K 导出、`/W4` + ASan、C ABI 宿主自验 ✅全部落地）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 / Q4_K 导出、`/W4` + ASan、C ABI 宿主自验、CI + 性能回归基准 ✅全部落地）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
 
 ## 许可证
 

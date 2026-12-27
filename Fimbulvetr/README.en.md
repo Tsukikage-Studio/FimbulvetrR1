@@ -15,12 +15,13 @@ An in-house local CPU inference engine for the FrostMol LLM (pure C++20, zero th
 |---|---|
 | GGUF v3 parsing, dense Transformer forward (GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm) | 🟢 Working |
 | Q8_0 / Q4_0 / Q4_K / F16 / F32 scalar + AVX2 kernels, runtime CPUID dispatch | 🟢 Working (`--selftest`: max AVX2 vs scalar diff 4.3e-6, Q4_K super-block 256 values / 144 bytes included) |
-| `fimbulvetr_core` static library split + pure C ABI `fimbulvetr.h` | 🟢 Library built with Release; `examples/hostSelftest.c` pure-C host self-test PASS (full ABI + deterministic replay, Q8_0/Q4_0) |
+| `fimbulvetr_core` static library split + pure C ABI `fimbulvetr.h` | 🟢 Library built with Release; `examples/hostSelftest.c` pure-C host self-test PASS (full ABI + deterministic replay, Q8_0/Q4_0/Q4_K quantization) |
 | In-house 114M end-to-end (train → export → inference) | 🟡 Training side ready: 32k BPE tokenizer trained, 0.96B tokens (3 shards, expandable to 8 ≈ 2.2B); pretraining pending. Export writes `frostmol.version=FrostModel-F0.1-114M` |
 | Batched prefill (lm_head once per prompt) + prefix KV cache (`--chat` incremental turns) | 🟢 Working (A/B output byte-identical) |
 | Q4_0 exporter (`exportGguf.py --quant q4_0`, bit-exact match against `quant.h`) | 🟢 Working |
 | Q4_K exporter (`exportGguf.py --quant q4_k`, ggml Q4_K_S, file_type 14) | 🟢 Working (~63MB; scalar/AVX2 self-test passes, exported model loads and generates) |
 | mmap read-only weight loading (no whole-file copy, demand paging, shared page cache) | 🟢 Working (`FIMBULVETR_NO_MMAP=1` falls back to whole-file read; A/B output identical) |
+| Performance regression benchmark (`bench/bench.py` + `bench/baseline.json`) and GitHub Actions CI | 🟢 Working (tiny fixture Q8_0 4 threads ≈366 tok/s, AVX2/scalar ≈1.97×; CI build + kernel/host self-tests + benchmark) |
 
 ## Build
 
@@ -34,6 +35,21 @@ Artifacts: `build/Release/fimbulvetr.exe` (CLI) and `build/Release/fimbulvetr_co
 All engine logic lives in `fimbulvetr_core`; the stable external boundary is the pure C ABI header `src/fimbulvetr.h`. The CLI is just one caller of it. AVX2 kernels are a separate translation unit (`/arch:AVX2`), dispatched at runtime via CPUID + XGETBV and falling back to scalar when unsupported; set `FIMBULVETR_NO_AVX2=1` to force scalar for A/B comparison.
 
 For architecture conventions, language boundaries, and P0/P1/P2 milestones, see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md).
+
+## Performance Regression Benchmark (CI)
+
+`FrostModel/makeTestGguf.py` generates a deterministic tiny GGUF (12 layers / d=512 / FFN 1536 / ctx 320 / byte-level vocab, ~38MB Q8_0) so loading, every quantization kernel, and the forward pass are covered without real weights; `bench/bench.py` parses the CLI's `[load]` / `[gen]` timing lines, emits JSON, and checks regressions:
+
+```bash
+python ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+    --max-tokens 256 --threads 4 --baseline bench/baseline.json
+```
+
+- Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
+- Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%
+- Refresh baseline: add `--save-baseline bench/baseline.json`
+- CI (`.github/workflows/ci.yml`): Ubuntu + Windows builds, `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
 
 ## Usage (CLI)
 
@@ -153,7 +169,7 @@ Each token reads about 525 MB of weights (24 layers + 151,936×896 lm_head, Q8_0
 
 ## Milestones
 
-P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_K export, `/W4` + ASan, C ABI host self-test ✅ all done) → P2 (`deepseek2`/MLA, MoE comparison); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
+P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_K export, `/W4` + ASan, C ABI host self-test, CI + performance regression benchmark ✅ all done) → P2 (`deepseek2`/MLA, MoE comparison); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
 
 ## Code Structure
 
@@ -168,6 +184,7 @@ P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_
 | `src/model.h/.cpp` | Forward pass: Embedding / RMSNorm / RoPE (precomputed cos/sin table) / GQA Attention / KV cache / SwiGLU / lm_head; optional QK-RMSNorm |
 | `src/fimbulvetr.h/.cpp` | Stable C ABI: `FvContext` lifecycle, encode/decode, forward logits; exposes no C++ types |
 | `src/main.cpp` | CLI argument parsing, ChatML assembly, sampler, streaming output, wide-char input to UTF-8, kernel self-test |
+| `bench/bench.py` | Performance regression benchmark: parses CLI timing lines, emits JSON, supports AVX2/scalar A/B and baseline thresholds |
 
 ## License
 

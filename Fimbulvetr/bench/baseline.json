@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "description": "Reference measurements on the maintainer machine (see result fields); bench.py --baseline compares decode/prefill tok/s within tolerancePct.",
+  "fixture": {
+    "script": "FrostModel/makeTestGguf.py",
+    "quant": "q8_0",
+    "seed": 20261227,
+    "maxTokens": 256,
+    "prompt": "The quick brown fox jumps over the lazy dog."
+  },
+  "tolerancePct": 30.0,
+  "reference": {
+    "platform": "Windows-10-10.0.19045-SP0",
+    "processor": "Intel64 Family 6 Model 151 Stepping 2, GenuineIntel",
+    "threads": 4
+  },
+  "metrics": {
+    "loadSec": 0.0,
+    "prefillTokPerSec": 400.0,
+    "decodeTokPerSec": 365.7142857142857,
+    "avx2DecodeSpeedup": 1.971428571428571
+  }
+}

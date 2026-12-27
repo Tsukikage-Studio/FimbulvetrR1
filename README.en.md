@@ -7,14 +7,14 @@
 
 > **Positioning**: the open-source edition serves research, teaching, and end-to-end technical proof; enterprise capabilities, hosted APIs, and commercial weights are licensed separately (see [MODEL_LICENSE.en.md](MODEL_LICENSE.en.md)).
 
-**FrostMol-110M full-stack in-house LLM**: tokenizer → pretraining → SFT → GGUF export → local CPU inference, all implemented inside the project with zero external inference framework dependencies.
+**FrostMol-110M full-stack in-house LLM**: tokenizer → pretraining → SFT → DPO alignment → GGUF export → local CPU inference, all implemented inside the project with zero external inference framework dependencies.
 
 ## Repository Layout
 
 | Directory | Contents |
 |---|---|
-| [`Fimbulvetr/`](Fimbulvetr/README.en.md) | Local CPU inference engine (pure C++20, zero third-party dependencies). GGUF v3 parsing, Q8_0/Q4_0/F16/F32 quantization, AVX2 + scalar dual kernels, GQA + RoPE + KV cache, pure C ABI (`fimbulvetr.h`), multi-turn CLI chat |
-| [`FrostModel/`](FrostModel/README.en.md) | Training pipeline (Python / PyTorch): in-house 32k BPE tokenizer, corpus download & encoding, pretraining, SFT, GGUF / HF export, evaluation (ppl / gen / lmeval) |
+| [`Fimbulvetr/`](Fimbulvetr/README.en.md) | Local CPU inference engine (pure C++20, zero third-party dependencies). GGUF v3 parsing, Q8_0/Q4_0/Q4_K/F16/F32 quantization, AVX2 + scalar dual kernels, GQA + RoPE + KV cache, pure C ABI (`fimbulvetr.h`), multi-turn CLI chat, performance regression benchmark and CI |
+| [`FrostModel/`](FrostModel/README.en.md) | Training pipeline (Python / PyTorch): in-house 32k BPE tokenizer, corpus download & encoding, pretraining, SFT, DPO alignment, GGUF / HF export, evaluation (ppl / gen / lmeval) |
 
 Tech version: **FrostModel-F0.1-114M** (written to GGUF metadata key `frostmol.version`).
 Model spec: ~114M parameters, 12 layers / d=768 / 12 heads / 4 KV heads / FFN 2560 / vocab 32000 / context 2048.
@@ -43,9 +43,11 @@ python -m venv .venv
 .venv\Scripts\python.exe trainTokenizer.py
 .venv\Scripts\python.exe prepareData.py
 
-# pretraining -> SFT -> GGUF export
+# pretraining -> SFT -> DPO alignment (optional) -> GGUF export
 .venv\Scripts\python.exe train.py --targetTokens 300000000 --noCompile
 .venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt --noCompile
+.venv\Scripts\python.exe makePref.py --ckpt checkpoints/sft.pt --outDir data/pref
+.venv\Scripts\python.exe dpo.py --ckpt checkpoints/sft.pt --out checkpoints/dpo.pt
 .venv\Scripts\python.exe exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 ```
 
@@ -65,6 +67,12 @@ Fimbulvetr\build\Release\fimbulvetr.exe --selftest
 ```
 
 Weights / data / checkpoints are not stored in the repository; produce them with the pipeline above.
+
+## CI and Performance Benchmark
+
+- `.github/workflows/ci.yml`: on push / PR runs training-side `FrostModel/selfTest.py` (pre-tokenizer / data pipeline / model / DPO), plus Ubuntu + Windows engine builds, `fimbulvetr --selftest` (AVX2 + forced scalar), `host_selftest` (Q8_0 / Q4_K), and a tiny GGUF performance benchmark (`--min-decode-tok-s 30`, `--min-avx2-speedup 1.15`), uploading the benchmark JSON as an artifact
+- Local reproduction (no real weights needed): `python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0`, then `python Fimbulvetr/bench/bench.py --exe Fimbulvetr/build/Release/fimbulvetr.exe --model bench-fixtures/tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline Fimbulvetr/bench/baseline.json`
+- Reference baseline `Fimbulvetr/bench/baseline.json` (i7-12700KF 4-thread median): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%; refresh with `--save-baseline`
 
 ## Further Reading
 
