@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tsukikage-Studio / JingYiZhang
+# Created: 2026-12-27
+#
+# CI keeps the training-side self-tests and the inference engine build/test/
+# benchmark green on Linux and Windows without shipping large weights: the
+# engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-selftest:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: FrostModel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: FrostModel/requirements.txt
+      - name: Install CPU PyTorch and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+      - name: Self-test (pretokenizer / data pipeline / model / DPO)
+        run: python selfTest.py
+      - name: Tiny GGUF fixture writer smoke
+        run: python makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            exe: build/fimbulvetr
+            host: build/host_selftest
+          - os: windows-latest
+            exe: build/Release/fimbulvetr.exe
+            host: build/Release/host_selftest.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install numpy for the tiny GGUF fixture
+        run: python -m pip install numpy
+      - name: Configure and build engine (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S Fimbulvetr -B Fimbulvetr/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Fimbulvetr/build -j
+      - name: Configure and build engine (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cmake -S Fimbulvetr -B Fimbulvetr/build -A x64
+          cmake --build Fimbulvetr/build --config Release
+      - name: Kernel self-test (AVX2 + scalar)
+        shell: bash
+        run: |
+          ./Fimbulvetr/${{ matrix.exe }} --selftest
+          FIMBULVETR_NO_AVX2=1 ./Fimbulvetr/${{ matrix.exe }} --selftest
+      - name: Generate tiny GGUF fixtures
+        run: |
+          python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0
+          python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q4_0.gguf --quant q4_0
+          python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q4_k.gguf --quant q4_k
+      - name: Host C ABI self-test (Q8_0 / Q4_K)
+        shell: bash
+        run: |
+          ./Fimbulvetr/${{ matrix.host }} bench-fixtures/tiny-q8_0.gguf 8
+          ./Fimbulvetr/${{ matrix.host }} bench-fixtures/tiny-q4_k.gguf 8
+      - name: Performance benchmark
+        shell: bash
+        run: |
+          python Fimbulvetr/bench/bench.py \
+            --exe Fimbulvetr/${{ matrix.exe }} \
+            --model bench-fixtures/tiny-q8_0.gguf \
+            --max-tokens 256 --runs 3 --scalar-runs 2 --threads 4 \
+            --min-decode-tok-s 30 --min-avx2-speedup 1.15 \
+            --out bench-result-${{ runner.os }}.json
+      - name: Upload benchmark result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-result-${{ runner.os }}
+          path: bench-result-${{ runner.os }}.json
+          if-no-files-found: ignore

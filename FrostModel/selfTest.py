@@ -98,9 +98,70 @@ def testDataPipeline():
     return ok
 
 
+def testDpo():
+    try:
+        import torch
+    except Exception as e:
+        print("[selfTest] torch not installed, skipping DPO check (%s)" % e)
+        return True
+    import copy
+    import math
+    from src.model import FrostModel, ModelConfig
+    from dpo import makePrefBatch, sequenceLogProbs, dpoLoss
+
+    # Analytic check: chosen advantage +2, rejected advantage 0, beta=1 ->
+    # loss = -log sigmoid(2), margin = 2, preference accuracy = 1.
+    piC = torch.tensor([2.0])
+    piR = torch.tensor([0.0])
+    refC = torch.tensor([0.0])
+    refR = torch.tensor([0.0])
+    loss, margins, acc = dpoLoss(piC, piR, refC, refR, beta=1.0)
+    ok = abs(float(loss) - 0.126928) < 1e-4
+    ok &= abs(float(margins) - 2.0) < 1e-6 and float(acc) == 1.0
+
+    cfg = ModelConfig(vocabSize=64, nLayer=2, nEmbd=32, nHead=2, nHeadKv=1, nFfn=64, ctxLen=64)
+    torch.manual_seed(0)
+    policy = FrostModel(cfg)
+    ref = copy.deepcopy(policy)
+    ref.requires_grad_(False)
+    ref.eval()
+    exs = [
+        ([4, 5, 6, 7], [8, 9, 10, 11], [12, 13, 14]),
+        ([4, 15, 16, 17, 18], [19, 20, 21], [22, 23, 24, 25]),
+    ]
+    x, y = makePrefBatch(exs, [0, 1], padId=0)
+    ok &= tuple(x.shape) == (4, 64) and tuple(y.shape) == (4, 64)
+    ok &= int((y != -100).sum()) == sum(len(c) + len(r) for _, c, r in exs)
+
+    opt = torch.optim.AdamW(policy.parameters(), lr=1e-2)
+    l0 = None
+    l1 = None
+    for step in range(15):
+        with torch.no_grad():
+            refLp = sequenceLogProbs(ref(x), y)
+        piLp = sequenceLogProbs(policy(x), y)
+        b = 2
+        loss, margins, acc = dpoLoss(piLp[:b], piLp[b:], refLp[:b], refLp[b:], beta=0.1)
+        if step == 0:
+            l0 = float(loss.detach())
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    with torch.no_grad():
+        refLp = sequenceLogProbs(ref(x), y)
+        piLp = sequenceLogProbs(policy(x), y)
+        loss, margins, acc = dpoLoss(piLp[:2], piLp[2:], refLp[:2], refLp[2:], beta=0.1)
+        l1 = float(loss)
+    ok &= math.isfinite(l0) and math.isfinite(l1) and l1 < l0
+    print("[selfTest] dpo (loss %.4f -> %.4f): %s" % (l0, l1, "PASS" if ok else "FAIL"))
+    return ok
+
+
 if __name__ == "__main__":
     ok1 = testPretok()
     ok2 = testDataPipeline()
     ok3 = testModel()
-    print("[selfTest] RESULT:", "PASS" if (ok1 and ok2 and ok3) else "FAIL")
-    sys.exit(0 if (ok1 and ok2 and ok3) else 1)
+    ok4 = testDpo()
+    allOk = ok1 and ok2 and ok3 and ok4
+    print("[selfTest] RESULT:", "PASS" if allOk else "FAIL")
+    sys.exit(0 if allOk else 1)

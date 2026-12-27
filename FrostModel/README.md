@@ -5,7 +5,7 @@
 > 技术版本号：**FrostModel-F0.1-114M**（F0.1 = 管线验证版；114M = 实际参数量级。随 GGUF 元数据键 `frostmol.version` 导出）
 > 演进规划：[docs/roadmap.html](docs/roadmap.html) — 从技术自证到生产力助手的分阶段路线图（网页版）
 
-从零训练一个 ~114M 参数的 decoder-only 语言模型（自训 BPE 32k 分词器 → 预训练 → SFT → 导出 GGUF），
+从零训练一个 ~114M 参数的 decoder-only 语言模型（自训 BPE 32k 分词器 → 预训练 → SFT → DPO 对齐 → 导出 GGUF），
 产物直接喂给自研 C++ 推理引擎 **Fimbulvetr**（`Tools/Fimbulvetr`）在端侧跑，形成「训练 + 推理全链路自研」闭环。
 
 ## 规格（ModelConfig 默认值）
@@ -37,16 +37,19 @@ Tools/FrostModel/
     corpus.py       游戏 CSV / parquet 语料读取
     quality.py      文档清洗 + 规则质量过滤 + 文档摘要（去重 / val 分派哈希）
     dedup.py        精确去重（blake2b-128）+ MinHash-LSH 近似去重
-    ggufWriter.py   GGUF v3 写出器（F32 / F16 / Q8_0）
+    ggufWriter.py   GGUF v3 写出器（F32 / F16 / Q8_0 / Q4_0 / Q4_K）
   downloadData.py   下载语料 → data/raw/
   trainTokenizer.py 自训 BPE 32k → data/tokenizer/tokenizer.json
   prepareData.py    数据管线（清洗/过滤/去重/文档边界）+ 编码 → data/tokens/train.bin + val.bin + meta.json
   train.py          预训练主循环（续训 / 验证 / best）
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
+  makePref.py       生成 DPO 偏好对（SFT 参考回答 = chosen，SFT 采样 = rejected）
+  dpo.py            DPO 对齐训练（冻结参考模型，只训策略）
+  makeTestGguf.py   生成确定性 tiny GGUF（CI / 引擎性能基准夹具）
   exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
   exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
   evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装
-  selfTest.py       轻量自检（预分词正则 + 模型前向）
+  selfTest.py       轻量自检（预分词正则 + 数据管线 + 模型前向 + DPO 损失）
   scripts/setupEnv.ps1  在项目内创建 .venv 并安装 PyTorch cu128
   scripts/setupEnv.bat  同上，cmd.exe 版（纯 ASCII + CRLF）
 ```
@@ -81,7 +84,11 @@ $py = ".venv\Scripts\python.exe"
 # 6) SFT（约 30 分钟）
 & $py sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt
 
-# 7) 导出 GGUF 并交给 Fimbulvetr 推理
+# 6.5) DPO 对齐（可选：SFT 模型采样 rejected + 参考回答 chosen 生成偏好对，再训练）
+& $py makePref.py --ckpt checkpoints/sft.pt --outDir data/pref
+& $py dpo.py --ckpt checkpoints/sft.pt --out checkpoints/dpo.pt
+
+# 7) 导出 GGUF 并交给 Fimbulvetr 推理（DPO 后把 --ckpt 换成 checkpoints/dpo.pt）
 & $py exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "你好，介绍一下你自己" -n 64
 
@@ -107,6 +114,8 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --resume checkpoints/latest.pt` 断点续训
 - `exportGguf.py --quant f32|f16|q4_0|q4_k|q8_0`（Q8_0 权重约 115MB，Q4_0 / Q4_K 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍，Q4_K 为 ggml 超块 256 值/144 字节、file_type 14 = Q4_K_S）
+- `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100`（输出 `data/pref/{train,val}.jsonl` + `meta.json`）
+- `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4`（`--refCkpt` 可另指参考模型；`--maxSteps` 用于快速冒烟）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
 - `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
 
@@ -118,6 +127,13 @@ F0.1 语料全量（3 × cci2 分片 90 万篇 + 游戏 QA 49,428 条），`prep
 - 游戏 QA 49,428 条：精确重复 10,103 条（20.4%）+ 近似重复 429 条 + 过滤 96 条（`too_short` 85 / `junk_heavy` 11）→ 38,800 条进入 3 轮重放（48.9M tokens，旧无去重管线 68.4M）
 - 产出：train **912.0M** tokens（通用 863.1M + 游戏 48.9M）+ val **1.63M** tokens（1,796 篇，摘要哈希 0.2% 抽样，文档级与 train 互斥；val 文档同时出现在 train 的旧泄漏已修）
 - 所有阈值与开关写进 `meta.json` 的 `pipeline` 段；`--noClean/--noQuality/--noDedup/--noNearDedup` 可做 A/B（20000 篇冒烟：开管线 67.9M tokens / 31.3 s，关管线 87.0M tokens / 17.7 s，差额主要来自游戏重复剔除）
+
+## DPO 对齐轮
+
+- 数据：`makePref.py` 复用 SFT 的 alpaca + 游戏 QA 题面；chosen = 参考回答，rejected = SFT checkpoint 温度采样（on-policy，默认 `--maxNew 80 --temp 0.9 --topK 40 --topP 0.9`），按 `--valCount` 切出验证集并写 `data/pref/meta.json`
+- 训练：`dpo.py` 实现标准 DPO 损失 `-log sigmoid(β·[(logπw−logπl)−(logπref_w−logπref_l)])`，log-prob 只累加回复 token（prompt 位掩码）；参考模型为冻结的初始 SFT 权重（`--refCkpt` 可另指），验证输出 loss / 偏好准确率 / margin
+- checkpoint 字段与 `sft.py` 兼容（`model` / `config` / `step`，另记 `dpo=true`、`dpoBeta`），可直接导出 GGUF 或跑 `evalModel.py`
+- 冒烟：RTX 5060 Ti 上 20 条偏好对生成约 21s，3 步 DPO 约 10s；`selfTest.py` 用 tiny 模型校验解析公式与损失下降
 
 ## 注意
 

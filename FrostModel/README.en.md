@@ -5,7 +5,7 @@
 > Tech version: **FrostModel-F0.1-114M** (F0.1 = pipeline validation release; 114M = approximate parameter scale; exported as GGUF metadata key `frostmol.version`)
 > Roadmap: [docs/roadmap.html](docs/roadmap.en.html) — phased roadmap from technical proof to productivity assistant (web page)
 
-Train a ~114M-parameter decoder-only language model from scratch (in-house 32k BPE tokenizer → pretraining → SFT → GGUF export);
+Train a ~114M-parameter decoder-only language model from scratch (in-house 32k BPE tokenizer → pretraining → SFT → DPO alignment → GGUF export);
 the output feeds directly into the in-house C++ inference engine **Fimbulvetr** (`Tools/Fimbulvetr`) for on-device execution, closing the "training + inference all in-house" loop.
 
 ## Specs (ModelConfig Defaults)
@@ -37,16 +37,19 @@ Tools/FrostModel/
     corpus.py       game CSV / parquet corpus loading
     quality.py      document cleaning + rule-based quality gate + document digest (dedup / val split hash)
     dedup.py        exact dedup (blake2b-128) + MinHash-LSH near dedup
-    ggufWriter.py   GGUF v3 writer (F32 / F16 / Q8_0)
+    ggufWriter.py   GGUF v3 writer (F32 / F16 / Q8_0 / Q4_0 / Q4_K)
   downloadData.py   download corpus -> data/raw/
   trainTokenizer.py train BPE 32k in-house -> data/tokenizer/tokenizer.json
   prepareData.py    data pipeline (clean / quality filter / dedup / doc boundaries) + encoding -> data/tokens/train.bin + val.bin + meta.json
   train.py          pretraining loop (resume / validation / best)
   sft.py            ChatML SFT (alpaca Chinese + game QA)
+  makePref.py       build DPO preference pairs (SFT reference answer = chosen, SFT sample = rejected)
+  dpo.py            DPO alignment training (frozen reference model, policy-only optimization)
+  makeTestGguf.py   deterministic tiny GGUF fixture generator (CI / engine benchmark)
   exportGguf.py     export GGUF loadable by Fimbulvetr
   exportHf.py       export HF Llama format (safetensors, directly usable with transformers/lm-eval, with numerical cross-check against the in-house forward)
   evalModel.py      three-in-one evaluation: full val.bin perplexity / fixed-prompt greedy generation smoke / lm-eval benchmark wrapper
-  selfTest.py       lightweight self-test (pre-tokenization regex + model forward)
+  selfTest.py       lightweight self-test (pre-tokenization regex + data pipeline + model forward + DPO loss)
   scripts/setupEnv.ps1  create project-local .venv and install PyTorch cu128
   scripts/setupEnv.bat  same for cmd.exe (pure ASCII + CRLF)
 ```
@@ -81,7 +84,11 @@ $py = ".venv\Scripts\python.exe"
 # 6) SFT (~30 min)
 & $py sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt
 
-# 7) Export GGUF and hand over to Fimbulvetr
+# 6.5) DPO alignment (optional: rejections sampled from the SFT model, reference answers as chosen)
+& $py makePref.py --ckpt checkpoints/sft.pt --outDir data/pref
+& $py dpo.py --ckpt checkpoints/sft.pt --out checkpoints/dpo.pt
+
+# 7) Export GGUF and hand over to Fimbulvetr (switch --ckpt to checkpoints/dpo.pt after DPO)
 & $py exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "Hello, introduce yourself" -n 64
 
@@ -107,6 +114,8 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
 - `train.py --resume checkpoints/latest.pt` resume training
 - `exportGguf.py --quant f16|q8_0|q4_0|q4_k|f32` (Q8_0 weights ~115MB, Q4_0 / Q4_K ~63MB, F16 ~220MB; Q4_K is the ggml 256-value/144-byte super-block, file_type 14 = Q4_K_S)
+- `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100` (writes `data/pref/{train,val}.jsonl` + `meta.json`)
+- `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4` (`--refCkpt` for a separate reference model; `--maxSteps` for smoke runs)
 - `exportHf.py --dtype float32|bfloat16` (default f32 preserves evaluation bit precision; cross-check threshold 1e-3, non-zero exit code if exceeded)
 - `evalModel.py --mode ppl` (canonical) vs `--maxWindows N` (sampled, log marks SAMPLED); `--mode lmeval` uses the HF directory
 
@@ -118,6 +127,13 @@ Full F0.1 corpus (3 × cci2 shards = 900k docs + 49,428 game QA rows); `prepareD
 - Game QA 49,428 rows: 10,103 exact duplicates (20.4%) + 429 near-duplicates + 96 filtered (`too_short` 85 / `junk_heavy` 11) → 38,800 accepted and replayed 3 rounds (48.9M tokens vs 68.4M under the old no-dedup pipeline)
 - Output: train **912.0M** tokens (general 863.1M + game 48.9M) + val **1.63M** tokens (1,796 docs, 0.2% digest-hash sample, disjoint from train at document level — fixes the old val/train leakage)
 - All thresholds and switches are recorded in `meta.json` `pipeline`; `--noClean/--noQuality/--noDedup/--noNearDedup` allow A/B (20k-doc smoke: pipeline ON 67.9M tokens / 31.3 s vs OFF 87.0M tokens / 17.7 s; the gap is mostly game duplicate removal)
+
+## DPO Alignment Round
+
+- Data: `makePref.py` reuses the SFT alpaca + game QA prompts; chosen = reference answer, rejected = temperature sample from the SFT checkpoint (on-policy; default `--maxNew 80 --temp 0.9 --topK 40 --topP 0.9`), splits out a validation set via `--valCount`, and writes `data/pref/meta.json`
+- Training: `dpo.py` implements the standard DPO loss `-log sigmoid(β·[(logπw−logπl)−(logπref_w−logπref_l)])`; log-probs accumulate completion tokens only (prompt positions masked); the reference model is a frozen copy of the initial SFT weights (`--refCkpt` can point elsewhere); validation logs loss / preference accuracy / margin
+- Checkpoint fields stay compatible with `sft.py` (`model` / `config` / `step`, plus `dpo=true`, `dpoBeta`) and export directly to GGUF or feed `evalModel.py`
+- Smoke: on RTX 5060 Ti, generating 20 preference pairs takes ~21s and 3 DPO steps ~10s; `selfTest.py` checks the analytic formula and loss decrease on a tiny model
 
 ## Notes
 
