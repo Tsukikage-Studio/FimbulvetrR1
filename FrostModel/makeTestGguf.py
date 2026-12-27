@@ -10,9 +10,9 @@
 # and decode arbitrary UTF-8 text with no merge table.
 #
 # --arch frostmol (default) generates the dense LLaMA-style fixture; --qkNorm
-# adds per-head Q/K RMSNorm tensors; --arch deepseek2 generates a tiny
-# MLA + DeepSeekMoE fixture (F32/F16 only: its dims are not block-aligned).
-"""Generate a tiny deterministic FrostMol / DeepSeek2 GGUF for CI and parity checks."""
+# adds per-head Q/K RMSNorm tensors; --arch fimbulvetr generates a tiny
+# MLA + fine-grained MoE fixture (F32/F16 only: its dims are not block-aligned).
+"""Generate a tiny deterministic FrostMol / Fimbulvetr GGUF for CI and parity checks."""
 import argparse
 import sys
 from pathlib import Path
@@ -41,21 +41,21 @@ TINY_FFN = 1536
 TINY_CTX = 320
 
 # Tiny MLA + MoE fixture (small enough for a pure-numpy parity reference).
-DS2_LAYERS = 4
-DS2_EMBD = 64
-DS2_HEADS = 4
-DS2_KEY_DIM = 16   # qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
-DS2_ROPE_DIM = 8
-DS2_VAL_DIM = 16
-DS2_Q_LORA_RANK = 16
-DS2_KV_LORA_RANK = 16
-DS2_DENSE_FFN = 64
-DS2_EXPERTS = 4
-DS2_EXPERTS_USED = 2
-DS2_EXPERTS_SHARED = 1
-DS2_EXPERT_FFN = 32
-DS2_DENSE_LAYERS = 1
-DS2_CTX = 128
+FV_LAYERS = 4
+FV_EMBD = 64
+FV_HEADS = 4
+FV_KEY_DIM = 16   # qk_head_dim = qk_nope_head_dim + qk_rope_head_dim
+FV_ROPE_DIM = 8
+FV_VAL_DIM = 16
+FV_Q_LORA_RANK = 16
+FV_KV_LORA_RANK = 16
+FV_DENSE_FFN = 64
+FV_EXPERTS = 4
+FV_EXPERTS_USED = 2
+FV_EXPERTS_SHARED = 1
+FV_EXPERT_FFN = 32
+FV_DENSE_LAYERS = 1
+FV_CTX = 128
 
 
 def packBytes(quant, arr):
@@ -144,48 +144,48 @@ def buildFrostMol(args, w, rng, tokens, vocab):
     return nLayer, d, ctx
 
 
-def buildDeepSeek2(args, w, rng, tokens, vocab):
+def buildFimbulvetr(args, w, rng, tokens, vocab):
     if args.quant not in ("f32", "f16"):
-        raise SystemExit("--arch deepseek2 夹具只支持 f32/f16（小维度不满足块量化对齐）")
-    nLayer = DS2_LAYERS
-    d = DS2_EMBD
-    nHead = DS2_HEADS
-    hd = DS2_KEY_DIM
-    ropeDim = DS2_ROPE_DIM
+        raise SystemExit("--arch fimbulvetr 夹具只支持 f32/f16（小维度不满足块量化对齐）")
+    nLayer = FV_LAYERS
+    d = FV_EMBD
+    nHead = FV_HEADS
+    hd = FV_KEY_DIM
+    ropeDim = FV_ROPE_DIM
     qkNope = hd - ropeDim
-    vhd = DS2_VAL_DIM
-    qLora = DS2_Q_LORA_RANK
-    kvLora = DS2_KV_LORA_RANK
-    denseFfn = DS2_DENSE_FFN
-    nExp = DS2_EXPERTS
-    kUsed = DS2_EXPERTS_USED
-    nShared = DS2_EXPERTS_SHARED
-    ffnE = DS2_EXPERT_FFN
-    denseLayers = DS2_DENSE_LAYERS
-    ctx = DS2_CTX
+    vhd = FV_VAL_DIM
+    qLora = FV_Q_LORA_RANK
+    kvLora = FV_KV_LORA_RANK
+    denseFfn = FV_DENSE_FFN
+    nExp = FV_EXPERTS
+    kUsed = FV_EXPERTS_USED
+    nShared = FV_EXPERTS_SHARED
+    ffnE = FV_EXPERT_FFN
+    denseLayers = FV_DENSE_LAYERS
+    ctx = FV_CTX
 
     ggmlType, fileType = QUANT_BACKEND[args.quant]
-    w.addStr("general.architecture", "deepseek2")
-    w.addStr("general.name", "DeepSeek2-Tiny")
-    w.addStr("deepseek2.version", "test-fixture")
+    w.addStr("general.architecture", "fimbulvetr")
+    w.addStr("general.name", "Fimbulvetr-Tiny")
+    w.addStr("fimbulvetr.version", "test-fixture")
     w.addU32("general.file_type", fileType)
-    w.addU32("deepseek2.block_count", nLayer)
-    w.addU32("deepseek2.embedding_length", d)
-    w.addU32("deepseek2.feed_forward_length", denseFfn)
-    w.addU32("deepseek2.attention.head_count", nHead)
-    w.addU32("deepseek2.attention.key_length", hd)
-    w.addU32("deepseek2.attention.value_length", vhd)
-    w.addU32("deepseek2.attention.q_lora_rank", qLora)
-    w.addU32("deepseek2.attention.kv_lora_rank", kvLora)
-    w.addU32("deepseek2.rope.dimension_count", ropeDim)
-    w.addF32("deepseek2.attention.layer_norm_rms_epsilon", 1e-6)
-    w.addF32("deepseek2.rope.freq_base", 10000.0)
-    w.addU32("deepseek2.context_length", ctx)
-    w.addU32("deepseek2.expert_count", nExp)
-    w.addU32("deepseek2.expert_used_count", kUsed)
-    w.addU32("deepseek2.expert_feed_forward_length", ffnE)
-    w.addU32("deepseek2.expert_shared_count", nShared)
-    w.addU32("deepseek2.leading_dense_block_count", denseLayers)
+    w.addU32("fimbulvetr.block_count", nLayer)
+    w.addU32("fimbulvetr.embedding_length", d)
+    w.addU32("fimbulvetr.feed_forward_length", denseFfn)
+    w.addU32("fimbulvetr.attention.head_count", nHead)
+    w.addU32("fimbulvetr.attention.key_length", hd)
+    w.addU32("fimbulvetr.attention.value_length", vhd)
+    w.addU32("fimbulvetr.attention.q_lora_rank", qLora)
+    w.addU32("fimbulvetr.attention.kv_lora_rank", kvLora)
+    w.addU32("fimbulvetr.rope.dimension_count", ropeDim)
+    w.addF32("fimbulvetr.attention.layer_norm_rms_epsilon", 1e-6)
+    w.addF32("fimbulvetr.rope.freq_base", 10000.0)
+    w.addU32("fimbulvetr.context_length", ctx)
+    w.addU32("fimbulvetr.expert_count", nExp)
+    w.addU32("fimbulvetr.expert_used_count", kUsed)
+    w.addU32("fimbulvetr.expert_feed_forward_length", ffnE)
+    w.addU32("fimbulvetr.expert_shared_count", nShared)
+    w.addU32("fimbulvetr.leading_dense_block_count", denseLayers)
     writeTokenizerMeta(w, tokens)
 
     def add2D(name, outDim, inDim, scale=0.02):
@@ -238,7 +238,7 @@ def buildDeepSeek2(args, w, rng, tokens, vocab):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="export/tiny-frostmol.gguf")
-    ap.add_argument("--arch", choices=["frostmol", "deepseek2"], default="frostmol")
+    ap.add_argument("--arch", choices=["frostmol", "fimbulvetr"], default="frostmol")
     ap.add_argument("--quant", choices=sorted(QUANT_BACKEND), default="q8_0")
     ap.add_argument("--qkNorm", action="store_true", help="frostmol only: add per-head Q/K RMSNorm")
     ap.add_argument("--layers", type=int, default=TINY_LAYERS)
@@ -259,7 +259,7 @@ def main():
     if args.arch == "frostmol":
         nLayer, d, ctx = buildFrostMol(args, w, rng, tokens, vocab)
     else:
-        nLayer, d, ctx = buildDeepSeek2(args, w, rng, tokens, vocab)
+        nLayer, d, ctx = buildFimbulvetr(args, w, rng, tokens, vocab)
 
     w.write(args.out)
     size = Path(args.out).stat().st_size

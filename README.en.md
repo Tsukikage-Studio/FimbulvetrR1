@@ -13,7 +13,7 @@
 
 | Directory | Contents |
 |---|---|
-| [`Fimbulvetr/`](Fimbulvetr/README.en.md) | Local CPU inference engine (pure C++20, zero third-party dependencies). GGUF v3 parsing, Q8_0/Q4_0/Q4_K/F16/F32 quantization, AVX2 + scalar dual kernels, GQA + RoPE + KV cache (fp32/fp16, sliding window, prefix reuse), QK-RMSNorm, architecture dispatch for `deepseek2` (MLA + DeepSeekMoE), pure C ABI (`fimbulvetr.h`), multi-turn CLI chat, performance regression benchmark, numpy parity checks and CI |
+| [`Fimbulvetr/`](Fimbulvetr/README.en.md) | Local CPU inference engine (pure C++20, zero third-party dependencies). GGUF v3 parsing, Q8_0/Q4_0/Q4_K/F16/F32 quantization, AVX2 + scalar dual kernels, GQA + RoPE + KV cache (fp32/fp16, sliding window, prefix reuse), QK-RMSNorm, architecture dispatch for `fimbulvetr` (MLA + MoE), pure C ABI (`fimbulvetr.h`), multi-turn CLI chat, performance regression benchmark, numpy parity checks and CI |
 | [`FrostModel/`](FrostModel/README.en.md) | Training pipeline (Python / PyTorch): in-house 32k BPE tokenizer, corpus download & encoding, pretraining (`--preset default|300m-deep`, the latter with QK-Norm), SFT, DPO alignment, GGUF / HF export, evaluation (ppl / gen / lmeval) |
 
 Tech version: **FrostModel-F0.1-114M** (written to GGUF metadata key `frostmol.version`; the parameter suffix follows the preset).
@@ -70,13 +70,13 @@ set FIMBULVETR_KV_FP16=1
 set FIMBULVETR_KV_WINDOW=512
 ```
 
-A pure-C host gets batch prefill via `fvPrefill`, locks a reusable system prefix via `fvSetPrefix` (`fvReset` rewinds to it instead of recomputing), and reads DeepSeekMoE per-expert load statistics via `fvExpertLoads`; the `deepseek2` tiny fixture and numpy parity reference live in `Fimbulvetr/bench/parity.py`.
+A pure-C host gets batch prefill via `fvPrefill`, locks a reusable system prefix via `fvSetPrefix` (`fvReset` rewinds to it instead of recomputing), and reads MoE per-expert load statistics via `fvExpertLoads`; the `fimbulvetr` tiny fixture and numpy parity reference live in `Fimbulvetr/bench/parity.py`.
 
 Weights / data / checkpoints are not stored in the repository; produce them with the pipeline above.
 
 ## CI and Performance Benchmark
 
-- `.github/workflows/ci.yml`: on push / PR runs training-side `FrostModel/selfTest.py` (pre-tokenizer / data pipeline / model / DPO / QK-Norm preset), plus Ubuntu + Windows engine builds, `fimbulvetr --selftest` (AVX2 + forced scalar), `host_selftest` (Q8_0 / Q4_K / DeepSeek2 / fp16 KV, including prefix reuse and expert load checks), `bench/parity.py` numerical parity (QK-Norm / deepseek2 MLA+MoE / sliding window / fp16 KV), and a tiny GGUF performance benchmark (`--min-decode-tok-s 30`, `--min-avx2-speedup 1.15`), uploading the benchmark JSON as an artifact
+- `.github/workflows/ci.yml`: on push / PR runs training-side `FrostModel/selfTest.py` (pre-tokenizer / data pipeline / model / DPO / QK-Norm preset), plus Ubuntu + Windows engine builds, `fimbulvetr --selftest` (AVX2 + forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV, including prefix reuse and expert load checks), `bench/parity.py` numerical parity (QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), and a tiny GGUF performance benchmark (`--min-decode-tok-s 30`, `--min-avx2-speedup 1.15`), uploading the benchmark JSON as an artifact
 - Local reproduction (no real weights needed): `python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0`, then `python Fimbulvetr/bench/bench.py --exe Fimbulvetr/build/Release/fimbulvetr.exe --model bench-fixtures/tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline Fimbulvetr/bench/baseline.json`
 - Reference baseline `Fimbulvetr/bench/baseline.json` (i7-12700KF 4-thread median): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%; refresh with `--save-baseline`
 

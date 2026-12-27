@@ -2,7 +2,7 @@
 // Copyright 2026 Tsukikage-Studio / JingYiZhang
 // Created: 2026-12-27
 //
-// Fimbulvetr CLI: local GGUF inference (frostmol / deepseek2 architectures).
+// Fimbulvetr CLI: local GGUF inference (frostmol / fimbulvetr architectures).
 // Usage text lives in usage().
 
 #include <algorithm>
@@ -322,7 +322,7 @@ int main(int argc, char** argv) {
                 "[load] %.2fs threads=%d simd=%s via=%s arch=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nHeadDim=%d nFfn=%d expert=%d/%d ctx=%d tied=%d kvFp16=%d kvWin=%d\n",
                 std::chrono::duration<double>(t1 - t0).count(), model.threadCount(),
                 kernels::avx2Enabled() ? "avx2" : "scalar", model.weightsMapped() ? "mmap" : "read",
-                cfg.arch == ModelArch::FrostMol ? "frostmol" : "deepseek2", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
+                cfg.arch == ModelArch::FrostMol ? "frostmol" : "fimbulvetr", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
                 cfg.nHead, cfg.nHeadKv, cfg.headDim, cfg.nFfn, cfg.nExpertUsed, cfg.nExpert, cfg.nCtx,
                 cfg.tieWordEmbeddings ? 1 : 0, cfg.kvFp16 ? 1 : 0, cfg.kvWindow);
 

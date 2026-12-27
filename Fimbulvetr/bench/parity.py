@@ -5,7 +5,7 @@
 # Numerical parity check: runs the Fimbulvetr CLI in --ids/--dump-logits mode
 # and compares the last-token logits against an independent pure-numpy
 # reference forward pass over the same GGUF file (frostmol dense / qk-norm,
-# deepseek2 MLA + DeepSeekMoE, optional sliding window and fp16 KV cache).
+# fimbulvetr MLA + MoE, optional sliding window and fp16 KV cache).
 """Compare engine logits against a numpy reference forward pass."""
 import argparse
 import os
@@ -212,24 +212,24 @@ def forwardFrostMol(m, ids, window=0):
     return logits[0].astype(np.float32)
 
 
-def forwardDeepSeek2(m, ids, window=0):
+def forwardFimbulvetr(m, ids, window=0):
     w = m.W
-    eps = m.f32("deepseek2.attention.layer_norm_rms_epsilon", 1e-6)
-    theta = m.f32("deepseek2.rope.freq_base", 10000.0)
-    nLayer = m.u32("deepseek2.block_count")
-    d = m.u32("deepseek2.embedding_length")
-    nFfn = m.u32("deepseek2.feed_forward_length")
-    nHead = m.u32("deepseek2.attention.head_count")
-    hd = m.u32("deepseek2.attention.key_length")
-    vhd = m.u32("deepseek2.attention.value_length", hd)
-    qLora = m.u32("deepseek2.attention.q_lora_rank", 0)
-    kvLora = m.u32("deepseek2.attention.kv_lora_rank")
-    ropeDim = m.u32("deepseek2.rope.dimension_count", hd // 2)
+    eps = m.f32("fimbulvetr.attention.layer_norm_rms_epsilon", 1e-6)
+    theta = m.f32("fimbulvetr.rope.freq_base", 10000.0)
+    nLayer = m.u32("fimbulvetr.block_count")
+    d = m.u32("fimbulvetr.embedding_length")
+    nFfn = m.u32("fimbulvetr.feed_forward_length")
+    nHead = m.u32("fimbulvetr.attention.head_count")
+    hd = m.u32("fimbulvetr.attention.key_length")
+    vhd = m.u32("fimbulvetr.attention.value_length", hd)
+    qLora = m.u32("fimbulvetr.attention.q_lora_rank", 0)
+    kvLora = m.u32("fimbulvetr.attention.kv_lora_rank")
+    ropeDim = m.u32("fimbulvetr.rope.dimension_count", hd // 2)
     qkNope = hd - ropeDim
-    nExp = m.u32("deepseek2.expert_count", 1)
-    kUsed = m.u32("deepseek2.expert_used_count", 0)
-    nShared = m.u32("deepseek2.expert_shared_count", 0)
-    nDense = m.u32("deepseek2.leading_dense_block_count", nLayer if nExp <= 1 else 0)
+    nExp = m.u32("fimbulvetr.expert_count", 1)
+    kUsed = m.u32("fimbulvetr.expert_used_count", 0)
+    nShared = m.u32("fimbulvetr.expert_shared_count", 0)
+    nDense = m.u32("fimbulvetr.leading_dense_block_count", nLayer if nExp <= 1 else 0)
     T = len(ids)
     cosQ, sinQ = ropeTables(ropeDim, T, theta)
     cosQ, sinQ = cosQ[:T], sinQ[:T]
@@ -321,8 +321,8 @@ def main():
 
     if m.arch == "frostmol":
         ref = forwardFrostMol(m, ids, window=args.window)
-    elif m.arch == "deepseek2":
-        ref = forwardDeepSeek2(m, ids, window=args.window)
+    elif m.arch == "fimbulvetr":
+        ref = forwardFimbulvetr(m, ids, window=args.window)
     else:
         raise RuntimeError("unsupported architecture %s" % m.arch)
 

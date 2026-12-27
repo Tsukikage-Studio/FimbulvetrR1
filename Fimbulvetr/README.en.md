@@ -23,9 +23,9 @@ An in-house local CPU inference engine for the FrostMol LLM (pure C++20, zero th
 | mmap read-only weight loading (no whole-file copy, demand paging, shared page cache) | 🟢 Working (`FIMBULVETR_NO_MMAP=1` falls back to whole-file read; A/B output identical) |
 | Performance regression benchmark (`bench/bench.py` + `bench/baseline.json`) and GitHub Actions CI | 🟢 Working (tiny fixture Q8_0 4 threads ≈366 tok/s, AVX2/scalar ≈1.97×; CI build + kernel/host self-tests + benchmark) |
 | KV cache capabilities: C ABI `fvPrefill` / `fvSetPrefix` / `fvLogits` / `fvPast`; optional fp16 KV cache; sliding-window ring buffer | 🟢 Working (`host_selftest` checks prefix reuse and logits vs full prefill diff <1e-4; `FIMBULVETR_KV_FP16=1` / `FIMBULVETR_KV_WINDOW=N` pass numpy parity) |
-| Architecture dispatch: `general.architecture` → `frostmol` (dense) / `deepseek2` (MLA + DeepSeekMoE) | 🟢 Working (`deepseek2` loads `attn_q_a/q_a_norm/q_b`, `attn_kv_a_mqa/kv_a_norm/kv_b`, `ffn_gate_inp`, `ffn_*_exps`, `ffn_*_shexp`; tiny fixture logits vs numpy reference max diff ~1e-7) |
-| DeepSeekMoE: fine-grained top-k routing (softmax → top-k → renormalize) + shared experts + per-expert load statistics (`fvExpertLoads`) | 🟢 Working (`host_selftest` verifies per-layer load sum matches token count; cleared on `fvReset`) |
-| Numerical parity script `bench/parity.py` (engine logits vs pure numpy reference) | 🟢 Working (frostmol QK-Norm / deepseek2 normal, sliding window, fp16 KV all PASS; wired into CI) |
+| Architecture dispatch: `general.architecture` → `frostmol` (dense) / `fimbulvetr` (MLA + MoE) | 🟢 Working (`fimbulvetr` loads `attn_q_a/q_a_norm/q_b`, `attn_kv_a_mqa/kv_a_norm/kv_b`, `ffn_gate_inp`, `ffn_*_exps`, `ffn_*_shexp`; tiny fixture logits vs numpy reference max diff ~1e-7) |
+| MoE: fine-grained top-k routing (softmax → top-k → renormalize) + shared experts + per-expert load statistics (`fvExpertLoads`) | 🟢 Working (`host_selftest` verifies per-layer load sum matches token count; cleared on `fvReset`) |
+| Numerical parity script `bench/parity.py` (engine logits vs pure numpy reference) | 🟢 Working (frostmol QK-Norm / fimbulvetr normal, sliding window, fp16 KV all PASS; wired into CI) |
 
 ## Build
 
@@ -53,7 +53,7 @@ python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtur
 - Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
 - Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%
 - Refresh baseline: add `--save-baseline bench/baseline.json`
-- CI (`.github/workflows/ci.yml`): Ubuntu + Windows builds, `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / DeepSeek2 / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / deepseek2 MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
+- CI (`.github/workflows/ci.yml`): Ubuntu + Windows builds, `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
 
 ## Usage (CLI)
 
@@ -135,7 +135,7 @@ Batch and prefix-reuse entry points (same ABI):
 - `const float* fvPrefill(ctx, ids, n, startPos)`: batch prefill; projects lm_head only for the last token and returns its logits.
 - `int fvSetPrefix(ctx, ids, n)`: runs a fixed prefix (system prompt / persona) once and snapshots its KV rows + logits; every following `fvReset(ctx)` rewinds to the prefix instead of clearing, so new sessions only prefill the suffix (`fvPrefixLength` queries it; `n == 0` clears it).
 - `int fvPast(ctx)` / `const float* fvLogits(ctx)`: current cache position and most recent logits.
-- `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`: DeepSeekMoE per-expert routed-token counters (all zeros for dense models).
+- `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`: MoE per-expert routed-token counters (all zeros for dense models).
 - Environment switches: `FIMBULVETR_KV_FP16=1` enables fp16 KV cache (roughly halves cache traffic); `FIMBULVETR_KV_WINDOW=N` enables sliding-window attention over the last N tokens (ring buffer); `fvKvFp16` / `fvKvWindow` report the active settings.
 
 ## Correctness Notes
@@ -144,8 +144,8 @@ Batch and prefix-reuse entry points (same ABI):
 - Model version: the training side writes `frostmol.version` into the GGUF on export (currently `FrostModel-F0.1-114M`); `gguf.cpp` collects unknown KV generically and queries on demand, so new keys have zero impact on the engine and old GGUFs without this key load fine.
 - ChatML template: in-house SFT uses ChatML; the CLI assembles it from the GGUF's embedded `chat_template` feature, and `--system` can override it.
 - Per-head Q/K RMSNorm (`attn_q_norm` / `attn_k_norm`): loaded when the tensors are detected; when the configuration declares `frostmol.attention.qk_norm=1` but the weights are missing, the engine errors out instead of silently computing wrong results; `exportGguf.py` writes both 1D F32 tensors plus that metadata for `qkNorm=True` checkpoints (e.g. the 300m-deep preset).
-- DeepSeek2 MLA cache row layout: `[k_nope (nHead·qkNope) | k_pe (ropeDim) | v (nHead·vHeadDim)]`; `attn_kv_a_mqa` emits `[c_kv | k_pe]`, `c_kv` is RMSNormed then expanded by `attn_kv_b` into per-head `[k_nope | v]`; RoPE only rotates the `rope.dimension_count` dims of q/k. Rules live in `docs/推理架构定稿.en.md`; `bench/parity.py` contains an isomorphic numpy reference.
-- DeepSeekMoE: router `softmax(all experts) → top-k → renormalize` (ties broken by lower expert index for determinism); expert weights are 3D tensors `[in, out, nExpert]` whose slices are ordinary 2D matrices; shared experts add with weight 1; layers before `leading_dense_block_count` use the dense FFN.
+- Fimbulvetr MLA cache row layout: `[k_nope (nHead·qkNope) | k_pe (ropeDim) | v (nHead·vHeadDim)]`; `attn_kv_a_mqa` emits `[c_kv | k_pe]`, `c_kv` is RMSNormed then expanded by `attn_kv_b` into per-head `[k_nope | v]`; RoPE only rotates the `rope.dimension_count` dims of q/k. Rules live in `docs/推理架构定稿.en.md`; `bench/parity.py` contains an isomorphic numpy reference.
+- MoE: router `softmax(all experts) → top-k → renormalize` (ties broken by lower expert index for determinism); expert weights are 3D tensors `[in, out, nExpert]` whose slices are ordinary 2D matrices; shared experts add with weight 1; layers before `leading_dense_block_count` use the dense FFN.
 - KV cache: fp32 by default; `FIMBULVETR_KV_FP16=1` stores fp16 (attention decodes the window rows to float first and reuses the same dot / weighted-sum kernels); `FIMBULVETR_KV_WINDOW=N` writes with `slot = pos % N` and attends only to `[pos-N+1, pos]` (prefix length must be ≤ window).
 - Validates `token_embd` / `output.weight` dimensions; removes redundant per-step logits zeroing.
 - Q4_0: kernels (`quant.h` / `kernelsAvx2.cpp`) and export (`exportGguf.py --quant q4_0`) are both in place; exporter and `quant.h` dequant formula are bit-exact (positive `d = amax/7` convention, range [-8,7]).
@@ -182,14 +182,14 @@ Each token reads about 525 MB of weights (24 layers + 151,936×896 lm_head, Q8_0
 
 ## Limitations
 
-- Architecture: `frostmol` (dense GQA + RoPE + SwiGLU, optional per-head Q/K RMSNorm) and `deepseek2` (MLA + DeepSeekMoE); shapes come from GGUF metadata. `deepseek2` is verified with tiny fixtures and the numpy reference only — no self-trained MLA weights yet, and the dense vs MoE training A/B has not been run.
-- Quantization: weight formats supported are F32 / F16 / Q8_0 / Q4_0 / Q4_K; other K-quant variants (Q5_K / Q6_K etc.) are not implemented. The `deepseek2` fixture uses F32/F16 only because its tiny dims are not block-aligned; the engine uses the same quantized row kernels for both architectures.
+- Architecture: `frostmol` (dense GQA + RoPE + SwiGLU, optional per-head Q/K RMSNorm) and `fimbulvetr` (MLA + MoE); shapes come from GGUF metadata. `fimbulvetr` is verified with tiny fixtures and the numpy reference only — no self-trained MLA weights yet, and the dense vs MoE training A/B has not been run.
+- Quantization: weight formats supported are F32 / F16 / Q8_0 / Q4_0 / Q4_K; other K-quant variants (Q5_K / Q6_K etc.) are not implemented. The `fimbulvetr` fixture uses F32/F16 only because its tiny dims are not block-aligned; the engine uses the same quantized row kernels for both architectures.
 - Prefill runs the transformer body token by token (no batched GEMM); `--chat` does incremental prefix KV per turn, single-shot `-p` always cold-starts; no GPU backend.
 - `main.cpp` still calls the internal model class directly and has not yet been switched to `fimbulvetr.h` (to be handled together in P1).
 
 ## Milestones
 
-P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_K export, `/W4` + ASan, C ABI host self-test, CI + performance regression benchmark ✅ all done) → P2 (`deepseek2`/MLA + DeepSeekMoE forward and load statistics 🟢, numerical parity and tiny fixtures ✅; remaining: self-trained MLA weights, 460M dense vs MoE training A/B, optional MTP / Muon); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
+P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_K export, `/W4` + ASan, C ABI host self-test, CI + performance regression benchmark ✅ all done) → P2 (`fimbulvetr`/MLA + MoE forward and load statistics 🟢, numerical parity and tiny fixtures ✅; remaining: self-trained MLA weights, 460M dense vs MoE training A/B, optional MTP / Muon); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
 
 ## Code Structure
 
@@ -201,11 +201,11 @@ P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_
 | `src/kernelsAvx2.cpp` | AVX2 kernels: Q8_0 / Q4_0 / Q4_K / F16 / F32 row dot products and attention vector ops (compiled separately with `/arch:AVX2`) |
 | `src/parallel.h` | Spin-first persistent thread pool: atomic task queue with dynamic chunking; main thread participates |
 | `src/tokenizer.h/.cpp` | Byte-level BPE: GPT-2 byte mapping, pre-tokenization, merge lookup, special tokens, chat_template |
-| `src/model.h/.cpp` | Model layer: dispatches on `general.architecture` to `frostmol` (Embedding / RMSNorm / RoPE / GQA / SwiGLU / lm_head, optional QK-RMSNorm) or `deepseek2` (MLA + DeepSeekMoE routing / shared experts / load statistics); KV cache (fp32/fp16, sliding-window ring buffer, prefix snapshot and rewind) |
+| `src/model.h/.cpp` | Model layer: dispatches on `general.architecture` to `frostmol` (Embedding / RMSNorm / RoPE / GQA / SwiGLU / lm_head, optional QK-RMSNorm) or `fimbulvetr` (MLA + MoE routing / shared experts / load statistics); KV cache (fp32/fp16, sliding-window ring buffer, prefix snapshot and rewind) |
 | `src/fimbulvetr.h/.cpp` | Stable C ABI: `FvContext` lifecycle, encode/decode, `fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`, expert load statistics; exposes no C++ types |
 | `src/main.cpp` | CLI argument parsing, ChatML assembly, sampler, streaming output, wide-char input to UTF-8, `--ids`/`--dump-logits`, kernel self-test |
 | `bench/bench.py` | Performance regression benchmark: parses CLI timing lines, emits JSON, supports AVX2/scalar A/B and baseline thresholds |
-| `bench/parity.py` | Numerical parity: pure numpy reference forward (frostmol/qkNorm, deepseek2 MLA+MoE, sliding window, fp16 KV) vs engine `--dump-logits` |
+| `bench/parity.py` | Numerical parity: pure numpy reference forward (frostmol/qkNorm, fimbulvetr MLA+MoE, sliding window, fp16 KV) vs engine `--dump-logits` |
 
 ## License
 

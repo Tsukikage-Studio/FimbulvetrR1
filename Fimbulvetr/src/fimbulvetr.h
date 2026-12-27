@@ -33,7 +33,7 @@ int fvVocabSize(const FvContext* ctx);
 int fvThreadCount(const FvContext* ctx);
 /* 1 = runtime AVX2 kernels active; 0 = scalar fallback. */
 int fvSimdAvx2(const FvContext* ctx);
-/* Architecture code: 0 = frostmol, 1 = deepseek2; -1 on error. */
+/* Architecture code: 0 = frostmol, 1 = fimbulvetr; -1 on error. */
 int fvArchitecture(const FvContext* ctx);
 /* 1 when the KV cache stores fp16 rows (FIMBULVETR_KV_FP16=1). */
 int fvKvFp16(const FvContext* ctx);
@@ -76,7 +76,7 @@ int fvSetPrefix(FvContext* ctx, const int* ids, int nIds);
 /* Locked prefix length in tokens (0 when none). */
 int fvPrefixLength(const FvContext* ctx);
 
-/* DeepSeekMoE expert width (1 for dense models). */
+/* MoE expert width for the fimbulvetr architecture (1 for dense models). */
 int fvExpertCount(const FvContext* ctx);
 
 /* Cumulative routed-token counts per expert since the last reset, laid out

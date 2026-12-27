@@ -53,7 +53,7 @@ Tools/FrostModel/
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
   makePref.py       生成 DPO 偏好对（SFT 参考回答 = chosen，SFT 采样 = rejected）
   dpo.py            DPO 对齐训练（冻结参考模型，只训策略）
-  makeTestGguf.py   生成确定性 tiny GGUF（CI / 性能基准 / 数值对拍夹具；支持 --arch frostmol|deepseek2、--qkNorm）
+  makeTestGguf.py   生成确定性 tiny GGUF（CI / 性能基准 / 数值对拍夹具；支持 --arch frostmol|fimbulvetr、--qkNorm）
   exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
   exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
   evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装

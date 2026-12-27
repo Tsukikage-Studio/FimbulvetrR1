@@ -5,8 +5,9 @@
 // Model forward passes for the two GGUF architecture families:
 //   frostmol  : LLaMA-style dense decoder (Pre-RMSNorm, rotate-half RoPE,
 //               GQA, SwiGLU, optional per-head QK-Norm, tied embeddings).
-//   deepseek2 : Multi-head Latent Attention (MLA) + DeepSeekMoE fine-grained
-//               top-k routing with shared experts and load statistics.
+//   fimbulvetr : Multi-head Latent Attention (MLA) + fine-grained top-k MoE
+//                routing with shared experts and load statistics. The GGUF
+//                contract is self-defined (not llama.cpp deepseek2 compatible).
 // Both paths share the KV cache storage (fp32 or fp16, optional sliding
 // window, locked prefix snapshot) and the quantized row matvec kernels.
 
@@ -48,10 +49,10 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
     const std::string arch = gf_.architecture();
     if (arch == "frostmol") {
         cfg_.arch = ModelArch::FrostMol;
-    } else if (arch == "deepseek2") {
-        cfg_.arch = ModelArch::DeepSeek2;
+    } else if (arch == "fimbulvetr") {
+        cfg_.arch = ModelArch::Fimbulvetr;
     } else {
-        throw std::runtime_error("不支持的 GGUF 架构: " + arch + "（支持 frostmol / deepseek2）");
+        throw std::runtime_error("不支持的 GGUF 架构: " + arch + "（支持 frostmol / fimbulvetr）");
     }
 
     // KV cache A/B switches live in the environment (like FIMBULVETR_NO_AVX2)
@@ -70,7 +71,7 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
     if (cfg_.arch == ModelArch::FrostMol) {
         loadFrostMol(maxCtx);
     } else {
-        loadDeepSeek2(maxCtx);
+        loadFimbulvetr(maxCtx);
     }
 
     allocKvCache();
@@ -178,8 +179,8 @@ void FrostMolModel::loadFrostMol(int maxCtx) {
     ropeHalf_ = cfg_.headDim / 2;
 }
 
-void FrostMolModel::loadDeepSeek2(int maxCtx) {
-    const std::string arch = "deepseek2";
+void FrostMolModel::loadFimbulvetr(int maxCtx) {
+    const std::string arch = "fimbulvetr";
     cfg_.nLayer = (int)gf_.getU32(arch + ".block_count", 0);
     cfg_.nEmbd = (int)gf_.getU32(arch + ".embedding_length", 0);
     cfg_.nHead = (int)gf_.getU32(arch + ".attention.head_count", 0);
@@ -205,13 +206,13 @@ void FrostMolModel::loadDeepSeek2(int maxCtx) {
     const int qkNope = cfg_.headDim - cfg_.ropeDim;
     if (cfg_.nLayer <= 0 || cfg_.nEmbd <= 0 || cfg_.nHead <= 0 || cfg_.headDim <= 0 || cfg_.vHeadDim <= 0 ||
         cfg_.kvLoraRank <= 0 || cfg_.ropeDim <= 0 || qkNope <= 0) {
-        throw std::runtime_error("GGUF 缺少 DeepSeek2 (MLA) 模型的必要结构参数");
+        throw std::runtime_error("GGUF 缺少 Fimbulvetr (MLA) 模型的必要结构参数");
     }
     const bool moeModel = cfg_.nExpert > 1;
     if (moeModel) {
         if (cfg_.nExpertUsed <= 0 || cfg_.nExpertUsed > cfg_.nExpert || cfg_.nFfnExpert <= 0 ||
             cfg_.nExpertShared < 0 || cfg_.nDenseLayer < 0 || cfg_.nDenseLayer > cfg_.nLayer) {
-            throw std::runtime_error("GGUF 的 DeepSeekMoE 元数据非法");
+            throw std::runtime_error("GGUF 的 Fimbulvetr MoE 元数据非法");
         }
     } else {
         cfg_.nExpert = 1;
@@ -333,7 +334,7 @@ void FrostMolModel::allocKvCache() {
 }
 
 void FrostMolModel::allocScratch() {
-    const int qkNope = cfg_.arch == ModelArch::DeepSeek2 ? cfg_.headDim - cfg_.ropeDim : 0;
+    const int qkNope = cfg_.arch == ModelArch::Fimbulvetr ? cfg_.headDim - cfg_.ropeDim : 0;
     const int kvFft = std::max(cfg_.nHeadKv * cfg_.headDim, cfg_.kvLoraRank + cfg_.ropeDim);
     const int kvFfn = std::max(cfg_.nHeadKv * cfg_.headDim, cfg_.nHead * (qkNope + cfg_.vHeadDim));
     const int ffnMax = std::max(cfg_.nFfn, cfg_.nFfnExpert);
@@ -575,7 +576,7 @@ void FrostMolModel::attentionFrostMol(int layer, int pos) {
     });
 }
 
-void FrostMolModel::attentionDeepSeek2(int layer, int pos) {
+void FrostMolModel::attentionFimbulvetr(int layer, int pos) {
     const int nHead = cfg_.nHead;
     const int hd = cfg_.headDim;
     const int ropeDim = cfg_.ropeDim;
@@ -662,7 +663,7 @@ void FrostMolModel::moeFfn(int layer, const float* x, float* out) {
         routerScores_[(size_t)e] = (float)s;
         if ((float)s > maxS) maxS = (float)s;
     }
-    // DeepSeekMoE V2 gating: softmax over all experts, keep top-k, renormalize
+    // MoE router gating: softmax over all experts, keep top-k, renormalize
     // the selected weights to sum to 1 (affine-agnostic scale of the top-k).
     double sumAll = 0.0;
     for (int e = 0; e < nExp; e++) {
@@ -757,7 +758,7 @@ void FrostMolModel::forwardBodyFrostMol(int tokenId, int pos) {
     nPast_ = pos + 1;
 }
 
-void FrostMolModel::forwardBodyDeepSeek2(int tokenId, int pos) {
+void FrostMolModel::forwardBodyFimbulvetr(int tokenId, int pos) {
     if (pos < 0 || pos >= cfg_.nCtx) {
         throw std::runtime_error("上下文超限：pos=" + std::to_string(pos) + " nCtx=" + std::to_string(cfg_.nCtx));
     }
@@ -803,7 +804,7 @@ void FrostMolModel::forwardBodyDeepSeek2(int tokenId, int pos) {
                     (size_t)cfg_.ropeDim * sizeof(float));
         cacheWriteRow(l, slotOf(pos), row);
 
-        attentionDeepSeek2(l, pos);
+        attentionFimbulvetr(l, pos);
 
         matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
         for (int i = 0; i < d; i++) x_[(size_t)i] += h_[(size_t)i];
@@ -824,7 +825,7 @@ const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
     if (cfg_.arch == ModelArch::FrostMol) {
         forwardBodyFrostMol(tokenId, pos);
     } else {
-        forwardBodyDeepSeek2(tokenId, pos);
+        forwardBodyFimbulvetr(tokenId, pos);
     }
     projectLogits();
     return logits_;
@@ -843,7 +844,7 @@ int FrostMolModel::prefill(const std::vector<int>& tokens, int startPos) {
         if (cfg_.arch == ModelArch::FrostMol) {
             forwardBodyFrostMol(tokens[i], startPos + (int)i);
         } else {
-            forwardBodyDeepSeek2(tokens[i], startPos + (int)i);
+            forwardBodyFimbulvetr(tokens[i], startPos + (int)i);
         }
     }
     forward(tokens.back(), startPos + (int)tokens.size() - 1);

@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
     int same = (n1 == n2) && (n1 <= 0 || memcmp(out1, out2, (size_t)n1 * sizeof(int)) == 0);
     failures += check(same, "fvReset + greedy replay is deterministic");
 
-    /* --- expert load statistics (DeepSeekMoE models only) --- */
+    /* --- expert load statistics (fimbulvetr MoE models only) --- */
     const int nExperts = fvExpertCount(ctx);
     if (nExperts > 1) {
         /* Counts are accumulated per routed token and cleared by fvReset. */

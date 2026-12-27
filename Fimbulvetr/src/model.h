@@ -3,7 +3,7 @@
 // Created: 2026-12-27
 //
 // Model layer of the Fimbulvetr CPU inference engine: GGUF weight loading,
-// per-architecture forward passes (frostmol dense / deepseek2 MLA+MoE), KV
+// per-architecture forward passes (frostmol dense / fimbulvetr MLA+MoE), KV
 // cache management (fp32 or fp16 storage, optional sliding window, locked
 // reusable prefix) and expert load statistics.
 
@@ -23,7 +23,7 @@
 // byte-for-byte unchanged when new architectures are added.
 enum class ModelArch : int {
     FrostMol = 0,
-    DeepSeek2 = 1,
+    Fimbulvetr = 1,
 };
 
 struct ModelConfig {
@@ -35,19 +35,19 @@ struct ModelConfig {
     int nHeadKv = 0;
     int nFfn = 0;
     int nCtx = 0;
-    int headDim = 0; // frostmol: per-head Q/K dim; deepseek2: qk_head_dim (nope + rope)
+    int headDim = 0; // frostmol: per-head Q/K dim; fimbulvetr: qk_head_dim (nope + rope)
     float rmsEps = 1e-6f;
     float ropeTheta = 1000000.f;
     bool tieWordEmbeddings = true;
     bool qkNorm = false; // frostmol only: per-head Q/K RMSNorm tensors present
 
-    // deepseek2 MLA dimensions (kv_lora_rank / q_lora_rank / qk_rope_head_dim).
+    // fimbulvetr MLA dimensions (kv_lora_rank / q_lora_rank / qk_rope_head_dim).
     int qLoraRank = 0;
     int kvLoraRank = 0;
     int ropeDim = 0;
     int vHeadDim = 0;
 
-    // deepseek2 DeepSeekMoE dimensions. nExpert <= 1 means the model is dense.
+    // fimbulvetr MoE dimensions. nExpert <= 1 means the model is dense.
     int nExpert = 1;
     int nExpertUsed = 0;
     int nExpertShared = 0;
@@ -123,7 +123,7 @@ private:
         const GgufTensor* upW = nullptr;
         const GgufTensor* downW = nullptr;
 
-        // deepseek2 MLA projections: q = RMSNorm(x @ q_a) @ q_b (or x @ q when
+        // fimbulvetr MLA projections: q = RMSNorm(x @ q_a) @ q_b (or x @ q when
         // qLoraRank == 0); kv_a produces [c_kv | k_pe] and kv_b expands c_kv
         // into per-head [k_nope | v] blocks.
         const GgufTensor* qAW = nullptr;
@@ -133,7 +133,7 @@ private:
         const GgufTensor* kvBW = nullptr;
         std::vector<float> kvANorm;
 
-        // deepseek2 DeepSeekMoE: router weights are pre-dequantized once at
+        // fimbulvetr MoE: router weights are pre-dequantized once at
         // load time (tiny [nExpert, nEmbd] matrix; avoids re-decoding in the
         // per-token router loop). Expert tensors are 3D [in, out, nExpert].
         bool moe = false;
@@ -147,7 +147,7 @@ private:
     };
 
     void loadFrostMol(int maxCtx);
-    void loadDeepSeek2(int maxCtx);
+    void loadFimbulvetr(int maxCtx);
     void allocKvCache();
     void allocScratch();
     void buildRopeTables();
@@ -158,9 +158,9 @@ private:
     void rmsnorm(float* out, const float* x, const float* w, int n) const;
     void applyRopeAt(float* base, int nHeads, int headStride, int ropeDims, int pos) const;
     void attentionFrostMol(int layer, int pos);
-    void attentionDeepSeek2(int layer, int pos);
+    void attentionFimbulvetr(int layer, int pos);
     void forwardBodyFrostMol(int tokenId, int pos);
-    void forwardBodyDeepSeek2(int tokenId, int pos);
+    void forwardBodyFimbulvetr(int tokenId, int pos);
     void embedToken(int tokenId);
     void projectLogits();
     // Shared cache access: slot index for an absolute position, row write

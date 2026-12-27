@@ -53,7 +53,7 @@ Tools/FrostModel/
   sft.py            ChatML SFT (alpaca Chinese + game QA)
   makePref.py       build DPO preference pairs (SFT reference answer = chosen, SFT sample = rejected)
   dpo.py            DPO alignment training (frozen reference model, policy-only optimization)
-  makeTestGguf.py   deterministic tiny GGUF fixture generator (CI / benchmark / parity); supports --arch frostmol|deepseek2 and --qkNorm
+  makeTestGguf.py   deterministic tiny GGUF fixture generator (CI / benchmark / parity); supports --arch frostmol|fimbulvetr and --qkNorm
   exportGguf.py     export GGUF loadable by Fimbulvetr
   exportHf.py       export HF Llama format (safetensors, directly usable with transformers/lm-eval, with numerical cross-check against the in-house forward)
   evalModel.py      three-in-one evaluation: full val.bin perplexity / fixed-prompt greedy generation smoke / lm-eval benchmark wrapper
