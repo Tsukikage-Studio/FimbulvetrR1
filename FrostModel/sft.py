@@ -71,7 +71,12 @@ def makeBatch(exs, idxs, padId):
         p, a = exs[i]
         x[r, :len(p)] = torch.tensor(p, dtype=torch.long)
         x[r, len(p):len(p) + len(a)] = torch.tensor(a, dtype=torch.long)
-        y[r, len(p):len(p) + len(a)] = torch.tensor(a, dtype=torch.long)
+        # FrostModel.forward does NOT shift targets internally (pretrain feeds
+        # y = tokens[1:]); place each answer token as the target of the
+        # position BEFORE it, so the last prompt token learns a[0] and
+        # a[-1] (<|im_end|>) becomes the target of the final answer token.
+        # Input position len(p)+len(a)-1 stays masked (-100).
+        y[r, len(p) - 1:len(p) - 1 + len(a)] = torch.tensor(a, dtype=torch.long)
     return x, y
 
 
