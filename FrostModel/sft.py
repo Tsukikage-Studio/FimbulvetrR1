@@ -13,6 +13,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
+from src.compileUtil import compileModel
 from src.corpus import iterGamePairs
 from src.model import FrostModel, ModelConfig
 
@@ -107,6 +108,9 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     raw = Path(args.dataDir) / "raw"
     tok = tokUtil.loadTokenizer(args.tokenizer)
     eotId = tok.token_to_id("<|endoftext|>")
@@ -141,12 +145,8 @@ def main():
 
     # Compile AFTER checkpoint loading so load_state_dict sees plain keys;
     # same rationale as train.py (fused kernels, 15-30% typical speedup).
-    if device.type == "cuda" and not args.noCompile:
-        try:
-            model = torch.compile(model)
-            print("[sft] torch.compile enabled", flush=True)
-        except Exception as e:
-            print("[sft] torch.compile unavailable, running eager: %s" % e, flush=True)
+    # compileModel degrades to eager when Triton is unavailable (Windows).
+    model = compileModel(model, device, not args.noCompile, "sft")
 
     decay, noDecay = [], []
     for n, p in model.named_parameters():

@@ -44,14 +44,14 @@ python -m venv .venv
 .venv\Scripts\python.exe prepareData.py
 
 # pretraining -> SFT -> DPO alignment (optional) -> GGUF export (add --preset 300m-deep for deep-slim + QK-Norm)
-.venv\Scripts\python.exe train.py --targetTokens 300000000 --noCompile
-.venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt --noCompile
+.venv\Scripts\python.exe train.py --targetTokens 300000000
+.venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt
 .venv\Scripts\python.exe makePref.py --ckpt checkpoints/sft.pt --outDir data/pref
 .venv\Scripts\python.exe dpo.py --ckpt checkpoints/sft.pt --out checkpoints/dpo.pt
 .venv\Scripts\python.exe exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 ```
 
-> `--noCompile`: `torch.compile` on Windows requires the community `triton-windows` package; pass this flag when triton is unavailable.
+> `--noCompile`: explicitly disables `torch.compile`; when Triton is unavailable (default on Windows), train/sft/dpo fall back to eager automatically and the flag is unnecessary.
 
 ### 3. Chat
 

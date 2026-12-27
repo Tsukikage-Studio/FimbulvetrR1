@@ -31,6 +31,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
+from src.compileUtil import compileModel
 from src.model import FrostModel, ModelConfig
 
 
@@ -152,6 +153,9 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     tok = tokUtil.loadTokenizer(args.tokenizer)
     eotId = tok.token_to_id("<|endoftext|>")
 
@@ -197,13 +201,9 @@ def main():
     ref.eval()
 
     # Compile AFTER loading weights so load_state_dict sees plain keys; same
-    # rationale as train.py / sft.py.
-    if device.type == "cuda" and not args.noCompile:
-        try:
-            model = torch.compile(model)
-            print("[dpo] torch.compile enabled", flush=True)
-        except Exception as e:
-            print("[dpo] torch.compile unavailable, running eager: %s" % e, flush=True)
+    # rationale as train.py / sft.py. compileModel degrades to eager when
+    # Triton is unavailable (Windows).
+    model = compileModel(model, device, not args.noCompile, "dpo")
 
     decay, noDecay = [], []
     for n, p in model.named_parameters():
