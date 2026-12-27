@@ -1,4 +1,8 @@
-﻿// 内核分派：运行时 CPU 特性检测 + 标量回退
+﻿// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tsukikage-Studio / JingYiZhang
+// Created: 2026-12-27
+//
+// Kernel dispatch: runtime CPU feature detection and scalar fallback.
 #include "kernels.h"
 
 #include <cstdlib>
@@ -11,6 +15,7 @@
 #include <intrin.h>
 #include <immintrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -19,7 +24,8 @@ namespace kernels {
 namespace {
 
 bool detectAvx2() {
-    if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false; // 用于 A/B 验证与兜底
+    // FIMBULVETR_NO_AVX2 is the A/B switch to compare scalar and AVX2 paths.
+    if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false;
 #if defined(_MSC_VER)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
@@ -30,7 +36,7 @@ bool detectAvx2() {
     const bool fma = (regs[2] & (1 << 12)) != 0;
     const bool f16c = (regs[2] & (1 << 29)) != 0;
     if (!osxsave || !avx || !fma || !f16c) return false;
-    if ((_xgetbv(0) & 0x6) != 0x6) return false; // OS 已保存 XMM/YMM 状态
+    if ((_xgetbv(0) & 0x6) != 0x6) return false; // OS saves XMM/YMM state
     __cpuidex(regs, 7, 0);
     return (regs[1] & (1 << 5)) != 0; // AVX2
 #elif defined(__x86_64__) || defined(__i386__)
@@ -41,7 +47,11 @@ bool detectAvx2() {
     const bool fma = (ecx & (1u << 12)) != 0;
     const bool f16c = (ecx & (1u << 29)) != 0;
     if (!osxsave || !avx || !fma || !f16c) return false;
-    if ((_xgetbv(0) & 0x6) != 0x6) return false;
+    // GCC/Clang do not guarantee _xgetbv without -mxsave, so read XCR0 via
+    // inline asm; bits 1/2 must be set for the OS to preserve YMM state.
+    unsigned int xlo = 0, xhi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if (((((uint64_t)xhi << 32) | xlo) & 0x6) != 0x6) return false;
     __cpuid_count(7, 0, eax, ebx, ecx, edx);
     return (ebx & (1u << 5)) != 0;
 #else
@@ -98,7 +108,7 @@ void vecScaleAdd(float* y, const float* x, float w, int n) {
 
 } // namespace kernels
 
-// 供模型层调用的统一分派入口（声明在 quant.h 中）
+// Unified dispatch entry called by the model layer (declared in quant.h).
 float ggmlDotRow(uint32_t type, const uint8_t* row, const float* x, int n) {
     switch (type) {
         case 0: return kernels::dotF32(row, x, n);

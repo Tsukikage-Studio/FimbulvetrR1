@@ -33,6 +33,9 @@ add_library(fimbulvetr_core STATIC
     src/fimbulvetr.cpp
 )
 target_include_directories(fimbulvetr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# ThreadPool uses std::thread; Linux needs -pthread through Threads::Threads.
+find_package(Threads REQUIRED)
+target_link_libraries(fimbulvetr_core PUBLIC Threads::Threads)
 
 # CLI 只是 fimbulvetr_core 的一个调用方；后续 UE 插件 FimbulvetrRuntime 同样直接链 fimbulvetr_core
 add_executable(fimbulvetr src/main.cpp)
