@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tsukikage-Studio / JingYiZhang
+// Created: 2026-12-27
+//
+// Implementation of the fimbulvetr.h pure C ABI on top of FrostMolModel.
+// Every entry point catches exceptions so no C++ unwinding crosses the ABI.
+
 #include "fimbulvetr.h"
 
 #include <cstdarg>
@@ -69,6 +76,12 @@ int fvSimdAvx2(const FvContext* ctx) {
     return kernels::avx2Enabled() ? 1 : 0;
 }
 
+int fvArchitecture(const FvContext* ctx) { return ctx ? ctx->model.archCode() : -1; }
+
+int fvKvFp16(const FvContext* ctx) { return ctx ? (ctx->model.kvFp16() ? 1 : 0) : 0; }
+
+int fvKvWindow(const FvContext* ctx) { return ctx ? ctx->model.kvWindow() : 0; }
+
 int fvEncode(const FvContext* ctx, const char* text, int parseSpecial, int* outIds, int maxIds) {
     if (!ctx || !text) return -1;
     try {
@@ -104,6 +117,58 @@ const float* fvForward(FvContext* ctx, int tokenId, int pos) {
     } catch (...) {
         return nullptr;
     }
+}
+
+const float* fvPrefill(FvContext* ctx, const int* tokenIds, int nTokens, int startPos) {
+    if (!ctx || !tokenIds || nTokens <= 0) return nullptr;
+    try {
+        std::vector<int> v(tokenIds, tokenIds + nTokens);
+        ctx->model.prefill(v, startPos);
+        return ctx->model.logits().data();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+int fvPast(const FvContext* ctx) { return ctx ? ctx->model.nPast() : -1; }
+
+const float* fvLogits(const FvContext* ctx) { return ctx ? ctx->model.logits().data() : nullptr; }
+
+int fvSetPrefix(FvContext* ctx, const int* ids, int nIds) {
+    if (!ctx || nIds < 0) return -1;
+    try {
+        if (nIds == 0) {
+            ctx->model.clearPrefix();
+            return 0;
+        }
+        if (!ids) return -1;
+        std::vector<int> v(ids, ids + nIds);
+        return ctx->model.setPrefix(v);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvPrefixLength(const FvContext* ctx) { return ctx ? ctx->model.prefixLength() : 0; }
+
+int fvExpertCount(const FvContext* ctx) { return ctx ? ctx->model.expertCount() : 0; }
+
+int fvExpertLoads(const FvContext* ctx, uint64_t* out, int cap) {
+    if (!ctx) return -1;
+    try {
+        const std::vector<uint64_t>& loads = ctx->model.expertLoads();
+        const int total = (int)loads.size();
+        if (out && cap >= total && total > 0) {
+            std::memcpy(out, loads.data(), sizeof(uint64_t) * (size_t)total);
+        }
+        return total;
+    } catch (...) {
+        return -1;
+    }
+}
+
+void fvClearExpertStats(FvContext* ctx) {
+    if (ctx) ctx->model.clearExpertStats();
 }
 
 } // extern "C"

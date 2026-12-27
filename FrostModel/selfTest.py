@@ -157,11 +157,50 @@ def testDpo():
     return ok
 
 
+def testQkNorm():
+    try:
+        import torch
+    except Exception as e:
+        print("[selfTest] torch not installed, skipping QK-Norm check (%s)" % e)
+        return True
+    from src.model import FrostModel, ModelConfig, presetConfig
+
+    cfg = presetConfig("300m-deep")
+    ok = bool(cfg.qkNorm) and (cfg.nLayer, cfg.nEmbd, cfg.nHead, cfg.nHeadKv, cfg.nFfn) == (32, 768, 12, 4, 3072)
+    # Analytic parameter count (tied embeddings) so CI does not allocate a
+    # 300M model just to check the preset shape.
+    hd = cfg.headDim
+    attn = cfg.nEmbd * cfg.nHead * hd + 2 * cfg.nEmbd * cfg.nHeadKv * hd + cfg.nHead * hd * cfg.nEmbd
+    ffn = 3 * cfg.nEmbd * cfg.nFfn
+    norms = 2 * cfg.nEmbd + 2 * hd
+    total = cfg.vocabSize * cfg.nEmbd + cfg.nLayer * (attn + ffn + norms) + cfg.nEmbd
+    ok &= total == 301454080
+
+    tinyCfg = ModelConfig(vocabSize=128, nLayer=2, nEmbd=64, nHead=4, nHeadKv=2, nFfn=128, ctxLen=32, qkNorm=True)
+    m = FrostModel(tinyCfg)
+    sd = m.state_dict()
+    ok &= "blocks.0.attn.qNorm" in sd and "blocks.0.attn.kNorm" in sd
+    x = torch.randint(0, 128, (2, 16))
+    y = torch.randint(0, 128, (2, 16))
+    _, loss = m(x, y)
+    loss.backward()
+    ok &= bool(torch.isfinite(loss)) and m.blocks[0].attn.qNorm.grad is not None
+    # The norm weight must actually participate in the forward graph.
+    with torch.no_grad():
+        before = m(x)
+        m.blocks[0].attn.qNorm.zero_()
+        after = m(x)
+    ok &= float((before - after).abs().max()) > 1e-4
+    print("[selfTest] qk-norm + 300m-deep preset (params %.2fM): %s" % (total / 1e6, "PASS" if ok else "FAIL"))
+    return ok
+
+
 if __name__ == "__main__":
     ok1 = testPretok()
     ok2 = testDataPipeline()
     ok3 = testModel()
     ok4 = testDpo()
-    allOk = ok1 and ok2 and ok3 and ok4
+    ok5 = testQkNorm()
+    allOk = ok1 and ok2 and ok3 and ok4 and ok5
     print("[selfTest] RESULT:", "PASS" if allOk else "FAIL")
     sys.exit(0 if allOk else 1)

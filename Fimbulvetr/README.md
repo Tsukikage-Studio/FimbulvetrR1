@@ -22,6 +22,10 @@
 | Q4_K 导出器（`exportGguf.py --quant q4_k`，ggml Q4_K_S，file_type 14） | 🟢 已跑通（约 63MB；标量/AVX2 自检通过，导出模型加载生成正常） |
 | mmap 只读映射权重加载（不拷贝整文件、按需分页、多进程共享页缓存） | 🟢 已跑通（`FIMBULVETR_NO_MMAP=1` 回退整文件读入，A/B 输出逐字一致） |
 | 性能回归基准（`bench/bench.py` + `bench/baseline.json`）与 GitHub Actions CI | 🟢 已跑通（tiny 夹具 Q8_0 4 线程 ≈366 tok/s，AVX2/标量 ≈1.97×；CI 构建 + 内核/宿主自检 + 基准） |
+| KV cache 能力补齐：C ABI `fvPrefill` / `fvSetPrefix` / `fvLogits` / `fvPast`，可选 fp16 KV cache、滑窗环形缓冲 | 🟢 已跑通（`host_selftest` 校验 prefix 复用与全量 prefill logits 差 <1e-4；`FIMBULVETR_KV_FP16=1` / `FIMBULVETR_KV_WINDOW=N` 与 numpy 参考对拍通过） |
+| 架构分派：`general.architecture` → `frostmol`（稠密）/ `fimbulvetr`（MLA + MoE） | 🟢 已跑通（`fimbulvetr` 加载 `attn_q_a/q_a_norm/q_b`、`attn_kv_a_mqa/kv_a_norm/kv_b`、`ffn_gate_inp`、`ffn_*_exps`、`ffn_*_shexp`；tiny 夹具与 numpy 参考 logits 最大差 ~1e-7） |
+| MoE：细粒度 top-k 路由（softmax→top-k→归一化）+ 共享专家 + 逐专家负载统计（`fvExpertLoads`） | 🟢 已跑通（`host_selftest` 校验各层负载之和与 token 数一致；`fvReset` 清零） |
+| 数值对拍脚本 `bench/parity.py`（引擎 logits vs 纯 numpy 参考） | 🟢 已跑通（frostmol QK-Norm / fimbulvetr 常规、滑窗、fp16 KV 均 PASS，接入 CI） |
 
 ## 构建
 
@@ -49,7 +53,7 @@ python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtur
 - 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
 - 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%
 - 更新基线：加 `--save-baseline bench/baseline.json`
-- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 构建、`--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
+- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 构建、`--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K / Fimbulvetr / fp16 KV）、数值对拍（`bench/parity.py`：QK-Norm / fimbulvetr MLA+MoE / 滑窗 / fp16 KV）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
 
 ## 用法（CLI）
 
@@ -71,6 +75,9 @@ fimbulvetr.exe -m <model.gguf> -p "Once upon a time" --raw
 
 # 内核数值自检（AVX2 vs 标量，无需模型）
 fimbulvetr.exe --selftest
+
+# 直接按 token id 输入并打印末位 logits（数值对拍 / 调试）
+fimbulvetr.exe -m <model.gguf> --ids 1,2,3,4 --dump-logits
 ```
 
 | 参数 | 说明 | 默认 |
@@ -86,6 +93,8 @@ fimbulvetr.exe --selftest
 | `--raw` | 不套 ChatML 模板 | off |
 | `--system` | 覆盖 ChatML system 提示 | 按模板自动 |
 | `--tokenize` | 分词调试 | off |
+| `--ids` | 逗号分隔 token id 列表（跳过分词，直接输入） | - |
+| `--dump-logits` | 打印最后一个输入位置的 logits（配合 `--ids` 对拍） | off |
 | `--selftest` | SIMD/标量内核数值对比 | off |
 
 ## 用法（C ABI，宿主嵌入）
@@ -119,14 +128,25 @@ int main(void) {
 }
 ```
 
-链接方式：include `src/fimbulvetr.h`，链 `fimbulvetr_core.lib`。约定：`fvCreate` 失败返回 `NULL` 并写错误串；logits 指针在下一次 `fvForward` / `fvReset` / `fvDestroy` 前有效；线程数、词表大小用 `fvThreadCount` / `fvVocabSize` 查询，不要写死。
+链接方式：include `src/fimbulvetr.h`，链 `fimbulvetr_core.lib`。约定：`fvCreate` 失败返回 `NULL` 并写错误串；logits 指针在下一次 `fvForward` / `fvPrefill` / `fvReset` / `fvDestroy` 前有效；线程数、词表大小用 `fvThreadCount` / `fvVocabSize` 查询，不要写死。
+
+批量与 prefix 复用接口（同一份 ABI）：
+
+- `const float* fvPrefill(ctx, ids, n, startPos)`：批量 prefill，只对最后一个 token 投影 lm_head，返回末位 logits。
+- `int fvSetPrefix(ctx, ids, n)`：把 system/persona 等固定前缀跑一次并快照 KV 与 logits；之后每次 `fvReset(ctx)` 回卷到前缀而非清空，新会话只需 prefill 后缀（`fvPrefixLength` 查询前缀长度，`n == 0` 清除前缀）。
+- `int fvPast(ctx)` / `const float* fvLogits(ctx)`：当前缓存位置与最近 logits。
+- `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`：MoE 逐专家路由计数统计（稠密模型返回全 0）。
+- 环境变量：`FIMBULVETR_KV_FP16=1` 启用 fp16 KV cache（约减半缓存读写）；`FIMBULVETR_KV_WINDOW=N` 启用最后 N token 的滑窗注意力（环形缓冲）；`FIMBULVETR_KV_FP16` / `WINDOW` 可通过 `fvKvFp16` / `fvKvWindow` 查询实际生效值。
 
 ## 正确性要点
 
 - 预分词与 `FrostModel/src/tok.py` 训练期分支**同一套规则**（3025 条样例 0 不一致对拍）：`(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`。
 - 模型版本号：训练侧导出 GGUF 时写入 `frostmol.version`（当前 `FrostModel-F0.1-114M`）；`gguf.cpp` 对未知 KV 泛化收录、按需查询，新增键对引擎零影响，旧 GGUF 不含该键也正常加载。
 - ChatML 模板：自研 SFT 用 ChatML；CLI 按 GGUF 内嵌 `chat_template` 特征组装，`--system` 可覆盖。
-- 每头 Q/K RMSNorm（`attn_q_norm` / `attn_k_norm`）：检测到张量即加载；配置声明需要而权重缺失时直接报错，不静默算错。
+- 每头 Q/K RMSNorm（`attn_q_norm` / `attn_k_norm`）：检测到张量即加载；配置声明 `frostmol.attention.qk_norm=1` 而权重缺失时直接报错，不静默算错；`exportGguf.py` 对 `qkNorm=True`（如 300m-deep 预设）写这两个 1D F32 张量与元数据。
+- Fimbulvetr MLA 缓存行布局：`[k_nope (nHead·qkNope) | k_pe (ropeDim) | v (nHead·vHeadDim)]`；`attn_kv_a_mqa` 输出 `[c_kv | k_pe]` 先对 `c_kv` 做 RMSNorm，再经 `attn_kv_b` 展开为每头 `[k_nope | v]`；RoPE 只作用于 q/k 的 `rope.dimension_count` 维。规则见 `docs/推理架构定稿.md`，`bench/parity.py` 有同构 numpy 参考。
+- MoE：路由 `softmax(全部专家) → top-k → 归一化`（平局取小专家号保证确定性），专家权重为 3D 张量 `[in, out, nExpert]`（按专家分片即普通 2D 矩阵），共享专家固定权重 1 叠加；`leading_dense_block_count` 之前的层走稠密 FFN。
+- KV cache：默认 fp32；`FIMBULVETR_KV_FP16=1` 存 fp16（评估注意力的窗口行先反量化到 float 再走同一套点积/加权累加内核）；`FIMBULVETR_KV_WINDOW=N` 用 `slot = pos % N` 环形写入，注意力只读 `[pos-N+1, pos]`，前缀长度需 ≤ 滑窗。
 - 校验 `token_embd` / `output.weight` 维度；去掉每步多余的 logits 清零。
 - Q4_0：`quant.h` / `kernelsAvx2.cpp` 内核 + `exportGguf.py --quant q4_0` 导出均已落地；导出端与 `quant.h` 反量化公式逐位对拍通过（d 取 amax/7 正值约定，值域 [-8,7]）。
 - Q4_K：ggml 超块格式（256 值 / 144 字节 = fp16 `d` + fp16 `dmin` + 12 字节 6-bit scale/min + 128 字节 4-bit q；每 32 值一个子块），反量化 `value = d·sc·q − dmin·m`；6-bit 打包与 `ggml` 的 `getScaleMinK4` 一致（j<4 取低 6 位，j≥4 与高 2 位拼合）。导出端 `q4_kBytes`（file_type 14 = Q4_K_S）与引擎标量/AVX2 内核对应；导出器自洽反量化 RMSE 0.0899（同数据 Q4_0 约 0.1312）。
@@ -161,10 +181,11 @@ int main(void) {
 | `src/kernelsAvx2.cpp` | AVX2 内核：Q8_0 / Q4_0 / Q4_K / F16 / F32 行点积与注意力向量运算（`/arch:AVX2` 单独编译） |
 | `src/parallel.h` | 自旋优先的持久线程池：原子任务队列动态分块，主线程参与 |
 | `src/tokenizer.h/.cpp` | 字节级 BPE：GPT-2 字节映射、预分词、merge 查表、特殊 token、chat_template |
-| `src/model.h/.cpp` | 前向：Embedding / RMSNorm / RoPE（预计算 cos/sin 表）/ GQA Attention / KV cache / SwiGLU / lm_head；可选 QK-RMSNorm |
-| `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
-| `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、内核自检 |
+| `src/model.h/.cpp` | 模型层：按 `general.architecture` 分派 `frostmol`（Embedding / RMSNorm / RoPE / GQA / SwiGLU / lm_head，可选 QK-RMSNorm）与 `fimbulvetr`（MLA + MoE 路由/共享专家/负载统计）；KV cache（fp32/fp16、滑窗环缓、prefix 快照与回卷） |
+| `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、`fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`、专家负载统计，不暴露任何 C++ 类型 |
+| `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、`--ids`/`--dump-logits`、内核自检 |
 | `bench/bench.py` | 性能回归基准：解析 CLI 计时行，输出 JSON，支持 AVX2/标量 A/B 与基线阈值 |
+| `bench/parity.py` | 数值对拍：纯 numpy 参考前向（frostmol/qkNorm、fimbulvetr MLA+MoE、滑窗、fp16 KV）对比引擎 `--dump-logits` |
 
 **自研 114M（Q8_0，i7-12700KF 16 线程，预训练 5k 步中途权重实测）**：
 
@@ -177,18 +198,18 @@ int main(void) {
 
 ## 限制
 
-- 架构：稠密 Transformer（GQA + RoPE + SwiGLU），支持可选 per-head Q/K RMSNorm；形状与规模参数全部从 GGUF 元数据读取。
-- 量化：权重格式支持 F32 / F16 / Q8_0 / Q4_0 / Q4_K；其余 K-quant（Q5_K / Q6_K 等）未实现。
+- 架构：`frostmol`（稠密 GQA + RoPE + SwiGLU，可选 per-head Q/K RMSNorm）与 `fimbulvetr`（MLA + MoE）均从 GGUF 元数据读取形状；`fimbulvetr` 目前仅用 tiny 夹具与 numpy 参考验证，尚未有自训 MLA 权重，MoE 的 dense vs MoE 训练 A/B 未做。
+- 量化：权重格式支持 F32 / F16 / Q8_0 / Q4_0 / Q4_K；其余 K-quant（Q5_K / Q6_K 等）未实现。`fimbulvetr` 夹具因小维度不满足块对齐只用 F32/F16，引擎本身对两种架构使用同一套量化行内核。
 - prefill 为逐 token body 前向（不做批量 GEMM）；`--chat` 已支持 prefix KV 逐轮增量，`-p` 单轮每次冷启动；无 GPU 后端。
 - `main.cpp` 暂仍直接调内部模型类，尚未改为经 `fimbulvetr.h` 调用（P1 合并处理）。
 
 ## 里程碑
 
-P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 / Q4_K 导出、`/W4` + ASan、C ABI 宿主自验、CI + 性能回归基准 ✅全部落地）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 / Q4_K 导出、`/W4` + ASan、C ABI 宿主自验、CI + 性能回归基准 ✅全部落地）→ P2（`fimbulvetr`/MLA + MoE 前向与负载统计 🟢、数值对拍与 tiny 夹具 ✅；剩余：自训 MLA 权重、dense vs MoE 460M 训练 A/B、MTP / Muon 可选项），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
 
 ## 许可证
 
 - 引擎代码：[Apache License 2.0](../LICENSE)
 - 模型权重与分词器（`frostmol-*.gguf`）：[FrostMol 模型许可协议](../MODEL_LICENSE.md)
 
-Copyright 2026 Tsukikage-Studio / 白夜（frost-zjy）
+Copyright 2026 Tsukikage-Studio / JingYiZhang

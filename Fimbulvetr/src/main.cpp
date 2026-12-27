@@ -1,5 +1,9 @@
-﻿// Fimbulvetr P0：纯 C++ 本地大模型推理 CLI
-// 用法见 usage()
+﻿// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tsukikage-Studio / JingYiZhang
+// Created: 2026-12-27
+//
+// Fimbulvetr CLI: local GGUF inference (frostmol / fimbulvetr architectures).
+// Usage text lives in usage().
 
 #include <algorithm>
 #include <chrono>
@@ -78,6 +82,8 @@ void usage() {
         "      --raw              不加 ChatML 模板，直接续写\n"
         "      --system <text>    自定义 ChatML system 提示（默认不加 system 段）\n"
         "      --tokenize         只分词并打印 token 与往返校验\n"
+        "      --ids <csv>        直接以逗号分隔的 token id 列表作为输入（跳过分词）\n"
+        "      --dump-logits      打印最后一个输入位置的 logits（配合 --ids 做数值对拍）\n"
         "      --selftest         对比 SIMD 与标量内核数值（无需模型）\n"
         "  -h, --help             显示本帮助\n");
 }
@@ -255,6 +261,9 @@ int main(int argc, char** argv) {
     bool rawMode = false;
     bool tokenizeMode = false;
     bool selfTestMode = false;
+    bool dumpLogits = false;
+    std::string idsCsv;
+    bool idsMode = false;
     std::string systemOverride;
     bool systemOverrideSet = false;
     bool chatMode = false;
@@ -283,6 +292,8 @@ int main(int argc, char** argv) {
         else if (a == "--name") chatName = need("--name");
         else if (a == "--system") { systemOverride = need("--system"); systemOverrideSet = true; }
         else if (a == "--tokenize") tokenizeMode = true;
+        else if (a == "--ids") { idsCsv = need("--ids"); idsMode = true; }
+        else if (a == "--dump-logits") dumpLogits = true;
         else if (a == "--selftest") selfTestMode = true;
         else if (a == "-h" || a == "--help") {
             usage();
@@ -296,7 +307,7 @@ int main(int argc, char** argv) {
         }
     }
     if (selfTestMode) return kernelSelfTest();
-    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode)) {
+    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode)) {
         usage();
         return 1;
     }
@@ -308,11 +319,41 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         const ModelConfig& cfg = model.cfg();
         fprintf(stderr,
-                "[load] %.2fs threads=%d simd=%s via=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nFfn=%d headDim=%d ctx=%d tied=%d\n",
+                "[load] %.2fs threads=%d simd=%s via=%s arch=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nHeadDim=%d nFfn=%d expert=%d/%d ctx=%d tied=%d kvFp16=%d kvWin=%d\n",
                 std::chrono::duration<double>(t1 - t0).count(), model.threadCount(),
-                kernels::avx2Enabled() ? "avx2" : "scalar", model.weightsMapped() ? "mmap" : "read", cfg.nVocab,
-                cfg.nLayer, cfg.nEmbd, cfg.nHead, cfg.nHeadKv, cfg.nFfn, cfg.headDim, cfg.nCtx,
-                cfg.tieWordEmbeddings ? 1 : 0);
+                kernels::avx2Enabled() ? "avx2" : "scalar", model.weightsMapped() ? "mmap" : "read",
+                cfg.arch == ModelArch::FrostMol ? "frostmol" : "fimbulvetr", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
+                cfg.nHead, cfg.nHeadKv, cfg.headDim, cfg.nFfn, cfg.nExpertUsed, cfg.nExpert, cfg.nCtx,
+                cfg.tieWordEmbeddings ? 1 : 0, cfg.kvFp16 ? 1 : 0, cfg.kvWindow);
+
+        if (idsMode) {
+            std::vector<int> ids;
+            std::string cur;
+            for (char c : idsCsv) {
+                if (c == ',') {
+                    if (!cur.empty()) {
+                        ids.push_back(atoi(cur.c_str()));
+                        cur.clear();
+                    }
+                } else if (c != ' ' && c != '\t') {
+                    cur.push_back(c);
+                }
+            }
+            if (!cur.empty()) ids.push_back(atoi(cur.c_str()));
+            if (ids.empty()) {
+                fprintf(stderr, "--ids 为空\n");
+                return 1;
+            }
+            model.reset();
+            model.prefill(ids, 0);
+            if (dumpLogits) {
+                const std::vector<float>& lg = model.logits();
+                printf("logits");
+                for (float v : lg) printf(" %.9g", (double)v);
+                printf("\n");
+            }
+            return 0;
+        }
 
         const Tokenizer& tok = model.tok();
 

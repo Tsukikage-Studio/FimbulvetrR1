@@ -179,6 +179,13 @@ def main():
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cfg = ModelConfig(**ck["config"])
+    if getattr(cfg, "qkNorm", False):
+        # HF LlamaAttention has no per-head QK-RMSNorm, so a silent export
+        # would drop qNorm/kNorm and break parity; fail with a clear pointer.
+        raise SystemExit(
+            "exportHf: qkNorm=True 的 checkpoint 无法映射为 HF Llama（缺少 per-head QK-Norm）；"
+            "请改用 exportGguf.py 导出给 Fimbulvetr"
+        )
     model = FrostModel(cfg)
     model.load_state_dict(ck["model"], strict=True)
     model.eval()

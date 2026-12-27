@@ -1,4 +1,12 @@
-﻿#pragma once
+﻿// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tsukikage-Studio / JingYiZhang
+// Created: 2026-12-27
+//
+// Quantized weight formats: GGML block dequantization and row dot products
+// for F32 / F16 / Q8_0 / Q4_0 / Q4_K, plus fp16 scalar conversion helpers used
+// by weight loading and the optional fp16 KV cache.
+
+#pragma once
 // 量化内核：GGML 块格式的反量化 / 点积（F32 / F16 / Q8_0 / Q4_0 / Q4_K）
 
 #include <cstddef>
@@ -60,6 +68,34 @@ inline float fp16ToFp32(uint16_t h) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
+}
+
+// IEEE float -> half (round to nearest even); used by the optional fp16 KV
+// cache. Overflow saturates to inf, values below the smallest subnormal flush
+// to signed zero, matching standard hardware conversion.
+inline uint16_t fp32ToFp16(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    const uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    const uint32_t expBits = (bits >> 23) & 0xFFu;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (expBits == 0xFFu) return (uint16_t)(sign | (mant ? 0x7E00u : 0x7C00u));
+    const int exp = (int)expBits - 127;
+    if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+    if (exp < -24) return sign;
+    if (exp < -14) {
+        // Subnormal half: value = m * 2^-24 with m in [0, 1023].
+        const uint32_t m = mant | 0x800000u;
+        const int shift = -exp - 1;
+        const uint32_t half = 1u << (shift - 1);
+        const uint32_t rounded = (m + half - 1 + ((m >> shift) & 1u)) >> shift;
+        return (uint16_t)(sign | rounded);
+    }
+    const uint32_t hExp = (uint32_t)(exp + 15) << 10;
+    const uint32_t rounded = mant + 0x0FFFu + ((mant >> 13) & 1u);
+    uint32_t h = hExp + (rounded >> 13);
+    if (h >= 0x7C00u) h = 0x7C00u;
+    return (uint16_t)(sign | h);
 }
 
 // Q4_K 子块 scale/min 解包（6 bit 紧缩在 12 字节内，与 ggml get_scale_min_k4 同构）：
