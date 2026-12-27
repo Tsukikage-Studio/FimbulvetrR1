@@ -322,10 +322,23 @@ int main(int argc, char** argv) {
             struct ChatTurn {
                 std::string user;
                 std::string assistant;
+                std::vector<int> answerIds; // generated token ids of this turn
             };
             std::vector<ChatTurn> hist;
+            // Incremental token context: the KV cache holds exactly these ids
+            // (minus the not-yet-forwarded <|im_end|> turn closer). History
+            // is NEVER re-encoded from strings: re-tokenizing the decoded
+            // answer can yield different ids, which would break the prefix
+            // match and silently downgrade every turn to a full re-prefill.
+            std::vector<int> cachedIds;
+            bool cacheValid = false;
             std::mt19937_64 chatRng(seed);
             const int stopId = tok.imEndId;
+            // Turn framing pieces, encoded once and reused every turn.
+            std::vector<int> systemIds = systemOverrideSet
+                ? tok.encode("<|im_start|>system\n" + systemOverride + "<|im_end|>\n")
+                : std::vector<int>();
+            std::vector<int> closeIds = tok.encode("<|im_end|>\n");
             printf("%s · Fimbulvetr 本地对话（模型: %s）\n命令: /exit 退出  /reset 清空会话  /help 帮助\n",
                    chatName.c_str(), modelPath.c_str());
             for (;;) {
@@ -342,6 +355,9 @@ int main(int argc, char** argv) {
                 if (line == "/exit" || line == "/quit") break;
                 if (line == "/reset") {
                     hist.clear();
+                    cachedIds.clear();
+                    model.reset();
+                    cacheValid = false;
                     printf("(会话已清空)\n");
                     continue;
                 }
@@ -350,39 +366,73 @@ int main(int argc, char** argv) {
                     continue;
                 }
 
-                // 组装全量 ChatML；超出上下文时从最早的轮次开始丢弃
-                std::vector<int> ids;
+                // New user turn framing (everything after the cached prefix).
+                std::vector<int> userSpan =
+                    tok.encode("<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n");
+
+                // Token length of one stored turn: framing + answer + closer.
+                auto spanLen = [&](size_t k) -> size_t {
+                    size_t t = tok.encode("<|im_start|>user\n" + hist[k].user +
+                                          "<|im_end|>\n<|im_start|>assistant\n").size();
+                    return t + hist[k].answerIds.size() + closeIds.size();
+                };
+                // Full context length if the oldest `base` turns were dropped.
+                auto totalLen = [&](size_t b) -> size_t {
+                    size_t t = systemIds.size();
+                    for (size_t k = b; k < hist.size(); k++) t += spanLen(k);
+                    return t + userSpan.size();
+                };
+                // 超出上下文时从最早的轮次开始丢弃
                 size_t base = 0;
-                for (;;) {
-                    std::string full;
-                    if (systemOverrideSet) full += "<|im_start|>system\n" + systemOverride + "<|im_end|>\n";
-                    for (size_t k = base; k < hist.size(); k++) {
-                        full += "<|im_start|>user\n" + hist[k].user + "<|im_end|>\n<|im_start|>assistant\n" +
-                                hist[k].assistant + "<|im_end|>\n";
-                    }
-                    full += "<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n";
-                    ids = tok.encode(full);
-                    if ((int)ids.size() + maxTokens <= cfg.nCtx) break;
-                    if (base + 1 >= hist.size()) break;
-                    base++;
-                }
-                if ((int)ids.size() >= cfg.nCtx) {
-                    printf("输入过长（%zu tokens >= ctx %d），请缩短输入或增大 --ctx\n", ids.size(), cfg.nCtx);
+                while (base < hist.size() && (int)totalLen(base) + maxTokens > cfg.nCtx) base++;
+                if ((int)totalLen(base) + maxTokens > cfg.nCtx) {
+                    printf("输入过长（约 %zu tokens >= ctx %d），请缩短输入或增大 --ctx\n", totalLen(base), cfg.nCtx);
                     continue;
                 }
+                if (base > 0) printf("(丢弃最早 %zu 轮对话)\n", base);
 
-                model.reset();
-                int pos = 0;
-                const std::vector<float>* logits = nullptr;
-                auto tg0 = std::chrono::steady_clock::now();
-                for (int id : ids) {
-                    logits = &model.forward(id, pos);
-                    pos++;
+                // FIMBULVETR_NO_PREFIX_KV=1 disables the append path for A/B
+                // testing, mirroring the FROSTAI_NO_AVX2 pattern. Checked at
+                // construction time so the rebuild path actually builds the
+                // full context instead of appending onto an unusable cache.
+                bool noPrefixKv = std::getenv("FIMBULVETR_NO_PREFIX_KV") != nullptr;
+                std::vector<int> delta; // append path: tokens after the cache
+                std::vector<int> full;  // rebuild path: the whole context
+                if (cacheValid && base == 0 && !noPrefixKv) {
+                    delta = closeIds; // close the previous assistant turn
+                    delta.insert(delta.end(), userSpan.begin(), userSpan.end());
+                } else {
+                    full = systemIds;
+                    for (size_t k = base; k < hist.size(); k++) {
+                        std::vector<int> span = tok.encode("<|im_start|>user\n" + hist[k].user +
+                                                           "<|im_end|>\n<|im_start|>assistant\n");
+                        span.insert(span.end(), hist[k].answerIds.begin(), hist[k].answerIds.end());
+                        span.insert(span.end(), closeIds.begin(), closeIds.end());
+                        full.insert(full.end(), span.begin(), span.end());
+                    }
+                    full.insert(full.end(), userSpan.begin(), userSpan.end());
                 }
+                bool cacheReuse = !delta.empty();
+                auto tg0 = std::chrono::steady_clock::now();
+                size_t prefillCount;
+                int pos;
+                if (cacheReuse) {
+                    pos = model.prefill(delta, (int)cachedIds.size());
+                    cachedIds.insert(cachedIds.end(), delta.begin(), delta.end());
+                    prefillCount = delta.size();
+                } else {
+                    model.reset();
+                    pos = model.prefill(full, 0);
+                    cachedIds = full;
+                    prefillCount = full.size();
+                }
+                cacheValid = true;
+                const std::vector<float>* logits = &model.logits();
                 auto tgPre = std::chrono::steady_clock::now();
                 printf("%s> ", chatName.c_str());
                 fflush(stdout);
                 std::string answer;
+                std::vector<int> answerIds;
                 int gen = 0;
                 for (int n = 0; n < maxTokens && pos < cfg.nCtx; n++) {
                     int nextId = sampleToken(*logits, temp, topK, topP, chatRng);
@@ -396,14 +446,21 @@ int main(int argc, char** argv) {
                     gen++;
                     logits = &model.forward(nextId, pos);
                     pos++;
+                    // keep cache bookkeeping in sync with what was forwarded
+                    cachedIds.push_back(nextId);
+                    answerIds.push_back(nextId);
                 }
                 printf("\n");
                 auto tg1 = std::chrono::steady_clock::now();
                 double preSec = std::chrono::duration<double>(tgPre - tg0).count();
                 double decSec = std::chrono::duration<double>(tg1 - tgPre).count();
-                fprintf(stderr, "[gen] prompt=%zu prefill=%.2fs gen=%d decode=%.2fs %.2f tok/s\n", ids.size(),
-                        preSec, gen, decSec, decSec > 0 ? (double)gen / decSec : 0.0);
-                hist.push_back(ChatTurn{line, answer});
+                fprintf(stderr, "[gen] prompt=%zu prefill=%.2fs (%s) gen=%d decode=%.2fs %.2f tok/s\n",
+                        prefillCount, preSec,
+                        cacheReuse ? ("prefix append " + std::to_string(delta.size()) +
+                                      ", cached " + std::to_string(cachedIds.size())).c_str()
+                                   : ("full " + std::to_string(prefillCount)).c_str(),
+                        gen, decSec, decSec > 0 ? (double)gen / decSec : 0.0);
+                hist.push_back(ChatTurn{line, answer, answerIds});
             }
             return 0;
         }
@@ -429,12 +486,10 @@ int main(int argc, char** argv) {
 
         model.reset();
         auto tg0 = std::chrono::steady_clock::now();
-        const std::vector<float>* logits = nullptr;
-        int pos = 0;
-        for (int id : ids) {
-            logits = &model.forward(id, pos);
-            pos++;
-        }
+        // Batch prefill: transformer body for every prompt token, lm_head
+        // projected once at the end (see FrostMolModel::prefill).
+        int pos = model.prefill(ids, 0);
+        const std::vector<float>* logits = &model.logits();
         auto tgPre = std::chrono::steady_clock::now();
         if (fprintf(stderr, "[prompt] %zu tokens encoded\n", ids.size()) < 0) return 1;
 

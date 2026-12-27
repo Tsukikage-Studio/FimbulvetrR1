@@ -45,7 +45,10 @@ class GgufWriter:
         self.kv.append((key, KV_F32, struct.pack("<f", float(val))))
 
     def addStr(self, key, val):
-        self.kv.append((key, KV_STR, val.encode("utf-8")))
+        # GGUF strings are u64 length-prefixed; _str() supplies the framing.
+        # Writing raw bytes here makes the C++ reader interpret the string
+        # payload itself as a length and abort with a bogus range error.
+        self.kv.append((key, KV_STR, _str(val.encode("utf-8"))))
 
     def addArrStr(self, key, items):
         payload = struct.pack("<IQ", ARR_STR, len(items))

@@ -35,6 +35,15 @@ public:
 
     // 输入一个 token（pos 从 0 递增），返回该位置 logits（长度 vocab）
     const std::vector<float>& forward(int tokenId, int pos);
+    // 批量 prefill：对 tokens 逐个做 transformer body，但只在最后一个 token
+    // 上计算 lm_head logits（prompt 期间不需要逐 token 词表投影，114M 下约省
+    // 20%+ prefill 计算量）。返回处理后的缓存位置（startPos + tokens.size()），
+    // 首个采样用的 logits 通过 logits() 取。
+    int prefill(const std::vector<int>& tokens, int startPos);
+    // 当前 KV cache 已缓存的 token 数（prefix KV 复用的判断依据）
+    int nPast() const { return nPast_; }
+    // 最近一次 forward/prefill 产生的 logits（在下次前向前有效）
+    const std::vector<float>& logits() const { return logits_; }
     // 清空 KV cache，开始新会话
     void reset();
 
@@ -57,6 +66,8 @@ private:
     void rmsnorm(float* out, const float* x, const float* w, int n) const;
     void applyRope(float* v, int nHeads, int pos) const;
     void attention(int layer, int pos);
+    // transformer body：embedding -> blocks -> final norm（不含 lm_head）
+    void forwardBody(int tokenId, int pos);
     std::vector<float> loadFloats(const GgufTensor& t) const;
 
     GgufFile gf_;
@@ -73,6 +84,7 @@ private:
 
     std::vector<std::vector<float>> kCache_;
     std::vector<std::vector<float>> vCache_;
+    int nPast_ = 0; // 已写入 KV cache 的 token 数
 
-    std::vector<float> x_, h_, q_, k_, v_, attnOut_, gate_, up_, scores_, logits_;
+    std::vector<float> x_, h_, q_, k_, v_, attnOut_, gate_, up_, logits_;
 };

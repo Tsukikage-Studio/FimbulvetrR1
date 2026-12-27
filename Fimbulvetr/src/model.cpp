@@ -151,7 +151,6 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
     gate_.assign((size_t)cfg_.nFfn, 0.f);
     up_.assign((size_t)cfg_.nFfn, 0.f);
     logits_.assign((size_t)cfg_.nVocab, 0.f);
-    scores_.assign((size_t)cfg_.nCtx, 0.f);
 
     if (nThreads <= 0) {
         unsigned hc = std::thread::hardware_concurrency();
@@ -164,6 +163,7 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
 void FrostMolModel::reset() {
     for (auto& c : kCache_) std::fill(c.begin(), c.end(), 0.f);
     for (auto& c : vCache_) std::fill(c.begin(), c.end(), 0.f);
+    nPast_ = 0;
 }
 
 void FrostMolModel::matvec(const GgufTensor& w, const float* x, float* y, const float* bias) {
@@ -254,7 +254,7 @@ void FrostMolModel::attention(int layer, int pos) {
     });
 }
 
-const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
+void FrostMolModel::forwardBody(int tokenId, int pos) {
     if (pos < 0 || pos >= cfg_.nCtx) {
         throw std::runtime_error("上下文超限：pos=" + std::to_string(pos) + " nCtx=" + std::to_string(cfg_.nCtx));
     }
@@ -313,10 +313,36 @@ const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
     }
 
     rmsnorm(h_.data(), x_.data(), outputNorm_.data(), nEmbd);
+    nPast_++;
+}
+
+const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
+    // Full forward: transformer body + lm_head projection.
+    forwardBody(tokenId, pos);
     if (outputW_) {
         matvec(*outputW_, h_.data(), logits_.data(), nullptr);
     } else {
         matvec(*embdW_, h_.data(), logits_.data(), nullptr);
     }
     return logits_;
+}
+
+int FrostMolModel::prefill(const std::vector<int>& tokens, int startPos) {
+    // Batch prefill of a prompt: every token runs the transformer body (so
+    // the KV cache is filled), but lm_head is only projected for the LAST
+    // token - prompt positions never need vocab logits. The lm_head is
+    // roughly 22% of the 114M parameter count, so skipping it for n-1
+    // prompt tokens removes that share from prefill cost entirely.
+    if (tokens.empty()) return startPos;
+    if (startPos < 0 || startPos + (int)tokens.size() > cfg_.nCtx) {
+        throw std::runtime_error("prefill 超限: pos " + std::to_string(startPos) + " + " +
+                                 std::to_string(tokens.size()) + " > nCtx=" + std::to_string(cfg_.nCtx));
+    }
+    for (size_t i = 0; i + 1 < tokens.size(); i++) {
+        forwardBody(tokens[i], startPos + (int)i);
+    }
+    // Last prompt token produces the logits used to sample the first
+    // generated token.
+    forward(tokens.back(), startPos + (int)tokens.size() - 1);
+    return startPos + (int)tokens.size();
 }
