@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <random>
 #include <string>
 #include <vector>
@@ -60,10 +61,12 @@ void usage() {
         "\n"
         "用法:\n"
         "  frostai -m <model.gguf> -p \"<prompt>\" [选项]\n"
+        "  frostai -m <model.gguf> --chat       交互式多轮对话\n"
         "\n"
         "选项:\n"
         "  -m, --model <path>     GGUF 模型路径（必填）\n"
         "  -p, --prompt <text>    输入提示词\n"
+        "  -i, --chat             交互式多轮对话（读 stdin，/exit 退出，/reset 清空）\n"
         "  -n, --max-tokens <N>   最多生成 token 数（默认 128）\n"
         "      --temp <F>         采样温度，0 为贪心（默认 0.7）\n"
         "      --top-k <N>        top-k 采样（默认 40）\n"
@@ -236,6 +239,7 @@ int main(int argc, char** argv) {
     bool selfTestMode = false;
     std::string systemOverride;
     bool systemOverrideSet = false;
+    bool chatMode = false;
 
     for (int i = 1; i < (int)args.size(); i++) {
         std::string a = args[(size_t)i];
@@ -256,6 +260,7 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") maxCtx = atoi(need("--ctx").c_str());
         else if (a == "--seed") seed = (uint64_t)strtoull(need("--seed").c_str(), nullptr, 10);
         else if (a == "--raw") rawMode = true;
+        else if (a == "-i" || a == "--chat") chatMode = true;
         else if (a == "--system") { systemOverride = need("--system"); systemOverrideSet = true; }
         else if (a == "--tokenize") tokenizeMode = true;
         else if (a == "--selftest") selfTestMode = true;
@@ -271,7 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     if (selfTestMode) return kernelSelfTest();
-    if (modelPath.empty() || (prompt.empty() && !tokenizeMode)) {
+    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode)) {
         usage();
         return 1;
     }
@@ -308,6 +313,96 @@ int main(int argc, char** argv) {
             std::string back = tok.decode(ids, false);
             printf("roundtrip: %s\n", back == prompt ? "OK" : "MISMATCH");
             return back == prompt ? 0 : 2;
+        }
+
+        if (chatMode) {
+            struct ChatTurn {
+                std::string user;
+                std::string assistant;
+            };
+            std::vector<ChatTurn> hist;
+            std::mt19937_64 chatRng(seed);
+            const int stopId = tok.imEndId;
+            printf("FrostAI 交互对话（模型: %s）\n命令: /exit 退出  /reset 清空会话  /help 帮助\n",
+                   modelPath.c_str());
+            for (;;) {
+                printf("\n你> ");
+                fflush(stdout);
+                std::string line;
+                if (!std::getline(std::cin, line)) {
+                    printf("\n");
+                    break;
+                }
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                    line.pop_back();
+                if (line.empty()) continue;
+                if (line == "/exit" || line == "/quit") break;
+                if (line == "/reset") {
+                    hist.clear();
+                    printf("(会话已清空)\n");
+                    continue;
+                }
+                if (line == "/help") {
+                    printf("命令: /exit 退出, /reset 清空会话, /help 帮助\n");
+                    continue;
+                }
+
+                // 组装全量 ChatML；超出上下文时从最早的轮次开始丢弃
+                std::vector<int> ids;
+                size_t base = 0;
+                for (;;) {
+                    std::string full;
+                    if (systemOverrideSet) full += "<|im_start|>system\n" + systemOverride + "<|im_end|>\n";
+                    for (size_t k = base; k < hist.size(); k++) {
+                        full += "<|im_start|>user\n" + hist[k].user + "<|im_end|>\n<|im_start|>assistant\n" +
+                                hist[k].assistant + "<|im_end|>\n";
+                    }
+                    full += "<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n";
+                    ids = tok.encode(full);
+                    if ((int)ids.size() + maxTokens <= cfg.nCtx) break;
+                    if (base + 1 >= hist.size()) break;
+                    base++;
+                }
+                if ((int)ids.size() >= cfg.nCtx) {
+                    printf("输入过长（%zu tokens >= ctx %d），请缩短输入或增大 --ctx\n", ids.size(), cfg.nCtx);
+                    continue;
+                }
+
+                model.reset();
+                int pos = 0;
+                const std::vector<float>* logits = nullptr;
+                auto tg0 = std::chrono::steady_clock::now();
+                for (int id : ids) {
+                    logits = &model.forward(id, pos);
+                    pos++;
+                }
+                auto tgPre = std::chrono::steady_clock::now();
+                printf("AI> ");
+                fflush(stdout);
+                std::string answer;
+                int gen = 0;
+                for (int n = 0; n < maxTokens && pos < cfg.nCtx; n++) {
+                    int nextId = sampleToken(*logits, temp, topK, topP, chatRng);
+                    if (nextId == stopId || nextId == tok.eotId) break;
+                    if (!tok.isSpecialId(nextId)) {
+                        std::string piece = tok.decode({nextId}, true);
+                        fwrite(piece.data(), 1, piece.size(), stdout);
+                        fflush(stdout);
+                        answer += piece;
+                    }
+                    gen++;
+                    logits = &model.forward(nextId, pos);
+                    pos++;
+                }
+                printf("\n");
+                auto tg1 = std::chrono::steady_clock::now();
+                double preSec = std::chrono::duration<double>(tgPre - tg0).count();
+                double decSec = std::chrono::duration<double>(tg1 - tgPre).count();
+                fprintf(stderr, "[gen] prompt=%zu prefill=%.2fs gen=%d decode=%.2fs %.2f tok/s\n", ids.size(),
+                        preSec, gen, decSec, decSec > 0 ? (double)gen / decSec : 0.0);
+                hist.push_back(ChatTurn{line, answer});
+            }
+            return 0;
         }
 
         // 组装输入：默认 ChatML 模板（与自研模型 SFT 一致）

@@ -40,6 +40,8 @@ Tools/FrostModel/
   train.py          预训练主循环（续训 / 验证 / best）
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
   exportGguf.py     导出 FrostAI 可加载的 GGUF
+  exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
+  evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装
   selfTest.py       轻量自检（预分词正则 + 模型前向）
   scripts/setupEnv.ps1  在项目内创建 .venv 并安装 PyTorch cu128
   scripts/setupEnv.bat  同上，cmd.exe 版（纯 ASCII + CRLF）
@@ -78,6 +80,15 @@ $py = ".venv\Scripts\python.exe"
 # 7) 导出 GGUF 并交给 FrostAI 推理
 & $py exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 Tools\FrostAI\build\Release\frostai.exe -m Tools\FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "你好，介绍一下你自己" -n 64
+
+# 8) 导出 HF Llama 格式（transformers / vLLM / lm-eval 直接加载；自带与自研前向的逐点数值对拍）
+& $py exportHf.py --ckpt checkpoints/sft.pt --out export/hf-sft
+
+# 9) 评测（见 evalModel.py，三合一）
+& $py evalModel.py --ckpt checkpoints/final.pt --mode ppl                  # val.bin 全量困惑度（canonical 口径）
+& $py evalModel.py --ckpt checkpoints/final.pt --mode ppl --maxWindows 64  # 快速抽样（训练中监控用）
+& $py evalModel.py --ckpt checkpoints/sft.pt --mode gen                    # 固定 prompt 贪心生成冒烟
+& $py evalModel.py --ckpt export/hf-sft --mode lmeval --tasks ceval-valid_computer_network  # 公共 benchmark（需 pip install lm-eval）
 ```
 
 ## 关键参数速查
@@ -86,6 +97,8 @@ Tools\FrostAI\build\Release\frostai.exe -m Tools\FrostModel\export\frostmol-110m
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --resume checkpoints/latest.pt` 断点续训
 - `exportGguf.py --quant f16|q8_0|f32`（Q8_0 权重约 115MB，F16 约 220MB）
+- `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
+- `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
 
 ## 注意
 
