@@ -57,7 +57,7 @@ void initUtf8Args() {
 
 void usage() {
     printf(
-        "Fimbulvetr（芬布尔之冬）—— 自研大模型本地推理引擎（GGUF / FrostMol / Q8_0）\n"
+        "Fimbulvetr（芬布尔之冬）—— 自研大模型本地推理引擎（GGUF / FrostMol）\n"
         "\n"
         "用法:\n"
         "  fimbulvetr -m <model.gguf> -p \"<prompt>\" [选项]\n"
@@ -209,6 +209,23 @@ int kernelSelfTest() {
     }
     ref = ggmlDotRowScalar(2, w4.data(), x.data(), n);
     got = kernels::dotQ4_0(w4.data(), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    // Q4_K super-block: 256 values / 144 bytes (d=dmin=2^-8, random 6-bit scale/min bytes and 4-bit quants)
+    const int nk = 256;
+    std::vector<uint8_t> wk((size_t)nk / 256 * 144);
+    const uint16_t dkHalf = 0x1C00; // 2^-8
+    for (int b = 0; b < nk / 256; b++) {
+        uint8_t* blk = wk.data() + (size_t)b * 144;
+        std::memcpy(blk, &dkHalf, 2);
+        std::memcpy(blk + 2, &dkHalf, 2);
+        for (int j = 0; j < 12; j++) blk[4 + j] = (uint8_t)(rng() & 0xFFu);
+        for (int j = 0; j < 128; j++) blk[16 + j] = (uint8_t)(rng() & 0xFFu);
+    }
+    std::vector<float> xk((size_t)nk);
+    for (auto& v : xk) v = uf(rng);
+    ref = ggmlDotRowScalar(12, wk.data(), xk.data(), nk);
+    got = kernels::dotQ4_K(wk.data(), xk.data(), nk);
     maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
 
     const bool pass = maxErr < 2e-3;

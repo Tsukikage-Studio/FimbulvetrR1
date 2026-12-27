@@ -13,16 +13,18 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
-from src.ggufWriter import GGML_F16, GGML_F32, GGML_Q4_0, GGML_Q8_0, GgufWriter, f16Bytes, f32Bytes, q4_0Bytes, q8_0Bytes
+from src.ggufWriter import (GGML_F16, GGML_F32, GGML_Q4_0, GGML_Q4_K, GGML_Q8_0, GgufWriter, f16Bytes,
+                            f32Bytes, q4_0Bytes, q4_kBytes, q8_0Bytes)
 
-# general.file_type 的 GGML_FTYPE 约定值
-FILE_TYPE = {"f32": 0, "f16": 1, "q4_0": 2, "q8_0": 7}
+# general.file_type 的 GGML_FTYPE 约定值（q4_k 全张量统一 Q4_K → Q4_K_S=14）
+FILE_TYPE = {"f32": 0, "f16": 1, "q4_0": 2, "q8_0": 7, "q4_k": 14}
 # 量化名 -> (GGML 类型常量, 张量序列化函数)
 QUANT_BACKEND = {
     "f32": (GGML_F32, f32Bytes),
     "f16": (GGML_F16, f16Bytes),
     "q4_0": (GGML_Q4_0, q4_0Bytes),
     "q8_0": (GGML_Q8_0, q8_0Bytes),
+    "q4_k": (GGML_Q4_K, q4_kBytes),
 }
 
 # 模型技术版本号：F0.1 = 第 0 代第 1 版（管线验证版），114M = 实际参数量级
@@ -34,7 +36,7 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--tokenizer", default="data/tokenizer/tokenizer.json")
     ap.add_argument("--out", default="export/frostmol-114m-f16.gguf")
-    ap.add_argument("--quant", choices=["f32", "f16", "q4_0", "q8_0"], default="f16")
+    ap.add_argument("--quant", choices=["f32", "f16", "q4_0", "q4_k", "q8_0"], default="f16")
     args = ap.parse_args()
 
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)

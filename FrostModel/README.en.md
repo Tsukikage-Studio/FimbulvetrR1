@@ -106,7 +106,7 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - A/B switches: `--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`; `--maxDocs N` scans only the first N general documents for quick smoke runs
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
 - `train.py --resume checkpoints/latest.pt` resume training
-- `exportGguf.py --quant f16|q8_0|f32` (Q8_0 weights ~115MB, F16 ~220MB)
+- `exportGguf.py --quant f16|q8_0|q4_0|q4_k|f32` (Q8_0 weights ~115MB, Q4_0 / Q4_K ~63MB, F16 ~220MB; Q4_K is the ggml 256-value/144-byte super-block, file_type 14 = Q4_K_S)
 - `exportHf.py --dtype float32|bfloat16` (default f32 preserves evaluation bit precision; cross-check threshold 1e-3, non-zero exit code if exceeded)
 - `evalModel.py --mode ppl` (canonical) vs `--maxWindows N` (sampled, log marks SAMPLED); `--mode lmeval` uses the HF directory
 

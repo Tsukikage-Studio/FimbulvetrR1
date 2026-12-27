@@ -14,6 +14,7 @@ float dotF32(const uint8_t* row, const float* x, int n);
 float dotF16(const uint8_t* row, const float* x, int n);
 float dotQ8_0(const uint8_t* row, const float* x, int n);
 float dotQ4_0(const uint8_t* row, const float* x, int n);
+float dotQ4_K(const uint8_t* row, const float* x, int n);
 
 // 向量运算（注意力路径）
 float vecDotF32(const float* a, const float* b, int n);
@@ -24,6 +25,7 @@ float dotF32Avx2(const uint8_t* row, const float* x, int n);
 float dotF16Avx2(const uint8_t* row, const float* x, int n);
 float dotQ8_0Avx2(const uint8_t* row, const float* x, int n);
 float dotQ4_0Avx2(const uint8_t* row, const float* x, int n);
+float dotQ4_KAvx2(const uint8_t* row, const float* x, int n);
 float vecDotF32Avx2(const float* a, const float* b, int n);
 void vecScaleAddAvx2(float* y, const float* x, float w, int n);
 
