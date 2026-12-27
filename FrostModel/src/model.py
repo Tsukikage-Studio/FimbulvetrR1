@@ -2,7 +2,9 @@
 """FrostMol 模型：LLaMA 风格 decoder-only（RMSNorm / rotate-half RoPE / GQA / SwiGLU / 共享词嵌入）。
 
 张量布局与 Fimbulvetr C++ 引擎的前向严格对齐：
-  - 无 QKV bias、无 QK norm、tie word embeddings（不导出 output.weight）
+  - 无 QKV bias、tie word embeddings（不导出 output.weight）
+  - 可选 per-head QK-RMSNorm（`qkNorm=True` 时在 RoPE 之前作用于 q/k，权重 ones 初始化，
+    导出为 attn_q_norm / attn_k_norm 并与 frostmol.attention.qk_norm=1 配套）
   - RoPE: rotate_half 形式，theta 取 ropeTheta
   - 注意力缩放 1/sqrt(headDim)，GQA 按 h -> h // nRep 分组
 """
@@ -35,6 +37,7 @@ class ModelConfig:
     ctxLen: int = 2048
     ropeTheta: float = 10000.0
     rmsEps: float = 1e-6
+    qkNorm: bool = False
 
     @property
     def headDim(self):
@@ -42,6 +45,23 @@ class ModelConfig:
 
     def toDict(self):
         return asdict(self)
+
+
+# Named model sizes selected by train.py --preset. Add new presets here so the
+# training and export scripts share one definition of each architecture.
+PRESETS = {
+    "default": ModelConfig(),
+    # Deep and narrow 300M tier: deeper stack with QK-RMSNorm for stability
+    # (the Fimbulvetr engine already loads attn_q_norm/attn_k_norm).
+    "300m-deep": ModelConfig(nLayer=32, nEmbd=768, nHead=12, nHeadKv=4, nFfn=3072, ctxLen=2048, qkNorm=True),
+}
+
+
+def presetConfig(name):
+    if name not in PRESETS:
+        raise ValueError("未知 preset: %s（可选: %s）" % (name, ", ".join(sorted(PRESETS))))
+    # Copy via toDict so callers cannot mutate the shared preset instance.
+    return ModelConfig(**PRESETS[name].toDict())
 
 
 class RMSNorm(nn.Module):
@@ -75,6 +95,14 @@ def applyRope(x, cos, sin):
     return out.type_as(x)
 
 
+def _headRmsNorm(x, weight, eps):
+    # Per-head QK-RMSNorm on the last (head_dim) axis; computed in fp32 so
+    # bf16 activations keep a stable normalization denominator.
+    xf = x.float()
+    y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return y.type_as(x) * weight
+
+
 class Attention(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -82,16 +110,26 @@ class Attention(nn.Module):
         self.nHead = cfg.nHead
         self.nHeadKv = cfg.nHeadKv
         self.hd = hd
+        self.eps = cfg.rmsEps
+        self.qkNorm = cfg.qkNorm
         self.qProj = nn.Linear(cfg.nEmbd, cfg.nHead * hd, bias=False)
         self.kProj = nn.Linear(cfg.nEmbd, cfg.nHeadKv * hd, bias=False)
         self.vProj = nn.Linear(cfg.nEmbd, cfg.nHeadKv * hd, bias=False)
         self.oProj = nn.Linear(cfg.nHead * hd, cfg.nEmbd, bias=False)
+        if self.qkNorm:
+            # Parameters exist only when enabled so existing checkpoints keep
+            # loading with strict=True (missing keys would otherwise fail).
+            self.qNorm = nn.Parameter(torch.ones(hd))
+            self.kNorm = nn.Parameter(torch.ones(hd))
 
     def forward(self, x, cos, sin):
         b, t, _ = x.shape
         q = self.qProj(x).view(b, t, self.nHead, self.hd).transpose(1, 2)
         k = self.kProj(x).view(b, t, self.nHeadKv, self.hd).transpose(1, 2)
         v = self.vProj(x).view(b, t, self.nHeadKv, self.hd).transpose(1, 2)
+        if self.qkNorm:
+            q = _headRmsNorm(q, self.qNorm, self.eps)
+            k = _headRmsNorm(k, self.kNorm, self.eps)
         q = applyRope(q, cos, sin)
         k = applyRope(k, cos, sin)
         nRep = self.nHead // self.nHeadKv

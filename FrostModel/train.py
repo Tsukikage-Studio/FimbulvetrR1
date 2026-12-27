@@ -11,7 +11,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.data import BinDataset
-from src.model import FrostModel, ModelConfig
+from src.model import FrostModel, ModelConfig, PRESETS, presetConfig
 
 
 def stateDict(model):
@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--noCompile", action="store_true",
                     help="disable torch.compile (e.g. for debugging)")
     ap.add_argument("--resume", default="")
+    ap.add_argument("--preset", choices=sorted(PRESETS), default="default",
+                    help="model size preset defined in src/model.py (default / 300m-deep)")
     ap.add_argument("--seed", type=int, default=1337)
     args = ap.parse_args()
 
@@ -79,11 +81,12 @@ def main():
     outDir = Path(args.outDir)
     outDir.mkdir(parents=True, exist_ok=True)
 
-    cfg = ModelConfig()
+    cfg = presetConfig(args.preset)
     model = FrostModel(cfg).to(device)
     nParams = model.numParams()
-    print("[train] model: layers=%d dim=%d ffn=%d vocab=%d params=%.2fM device=%s" % (
-        cfg.nLayer, cfg.nEmbd, cfg.nFfn, cfg.vocabSize, nParams / 1e6, device), flush=True)
+    print("[train] preset=%s model: layers=%d dim=%d ffn=%d vocab=%d qkNorm=%d params=%.2fM device=%s" % (
+        args.preset, cfg.nLayer, cfg.nEmbd, cfg.nFfn, cfg.vocabSize, 1 if cfg.qkNorm else 0,
+        nParams / 1e6, device), flush=True)
 
     decay, noDecay = [], []
     for n, p in model.named_parameters():
@@ -110,6 +113,9 @@ def main():
     bestVal = 1e9
     if args.resume:
         ck = torch.load(args.resume, map_location="cpu", weights_only=False)
+        ckCfg = ModelConfig(**ck["config"])
+        if ckCfg.toDict() != cfg.toDict():
+            raise SystemExit("[train] --resume checkpoint 配置与 --preset %s 不一致: %s" % (args.preset, ckCfg.toDict()))
         model.load_state_dict(ck["model"])
         optimizer.load_state_dict(ck["optimizer"])
         startStep = int(ck["step"]) + 1

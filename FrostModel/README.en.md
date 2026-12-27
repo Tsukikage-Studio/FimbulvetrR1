@@ -20,8 +20,16 @@ the output feeds directly into the in-house C++ inference engine **Fimbulvetr** 
 | Training budget | 2.2B tokens (Chinchilla 20×) | Single 16 GB card (RTX 5060 Ti) bf16 |
 | Inference integration | Export GGUF (F16 / Q8_0) + frostmol architecture metadata | Loaded by Fimbulvetr with zero changes |
 
+### Model Presets (`src/model.py` → `PRESETS`, selected with `train.py --preset`)
+
+| Name | Config | Params (tied) | Notes |
+|---|---|---|---|
+| `default` | 12 layers · d=768 · 12 heads / 4 KV · FFN 2560 · ctx 2048 | ~114.25M | F0.1 default spec |
+| `300m-deep` | 32 layers · d=768 · 12 heads / 4 KV · FFN 3072 · ctx 2048 · `qkNorm=True` | 301.45M | Deep-slim + per-head QK-RMSNorm (RMSNorm per head before RoPE, ones-initialized) |
+
 Design alignment (strictly consistent with `Tools/Fimbulvetr/src`):
-- Tensor names `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … no QKV bias, no QK norm, `output.weight` not exported (tied)
+- Tensor names `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … no QKV bias, `output.weight` not exported (tied); no QK norm by default, `qkNorm=True` additionally exports per-layer `attn_q_norm.weight` / `attn_k_norm.weight` (length head_dim) and writes `frostmol.attention.qk_norm=1`
+- `exportHf.py` only supports `qkNorm=False` checkpoints (HF Llama has no per-head QK-Norm; it fails with a clear pointer to `exportGguf.py`)
 - Weight dims in GGUF notation `[in, out]`, data in `[out, in]` row-major order
 - Pre-tokenization rules = built-in `PRETOK_PATTERN`, aligned branch-by-branch with Fimbulvetr C++ `encodeSegment` (contractions, symbol+letter, whitespace lookback, etc.); `mirrorPieces` vs `regexPieces` compared on 3,025 samples with 0 mismatches
 - ChatML template `<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n`, consistent with `main.cpp`
@@ -45,16 +53,16 @@ Tools/FrostModel/
   sft.py            ChatML SFT (alpaca Chinese + game QA)
   makePref.py       build DPO preference pairs (SFT reference answer = chosen, SFT sample = rejected)
   dpo.py            DPO alignment training (frozen reference model, policy-only optimization)
-  makeTestGguf.py   deterministic tiny GGUF fixture generator (CI / engine benchmark)
+  makeTestGguf.py   deterministic tiny GGUF fixture generator (CI / benchmark / parity); supports --arch frostmol|deepseek2 and --qkNorm
   exportGguf.py     export GGUF loadable by Fimbulvetr
   exportHf.py       export HF Llama format (safetensors, directly usable with transformers/lm-eval, with numerical cross-check against the in-house forward)
   evalModel.py      three-in-one evaluation: full val.bin perplexity / fixed-prompt greedy generation smoke / lm-eval benchmark wrapper
-  selfTest.py       lightweight self-test (pre-tokenization regex + data pipeline + model forward + DPO loss)
+  selfTest.py       lightweight self-test (pre-tokenization regex + data pipeline + model forward + DPO loss + QK-Norm/300m-deep preset)
   scripts/setupEnv.ps1  create project-local .venv and install PyTorch cu128
   scripts/setupEnv.bat  same for cmd.exe (pure ASCII + CRLF)
 ```
 
-## Execution Order (manually triggered by Baiye)
+## Execution Order (manually triggered)
 
 ```powershell
 # 0) Environment: project-local .venv (auto-detects py -3.9 / Python 3.9+; Blackwell sm_120 requires cu128)
@@ -112,8 +120,9 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - Val split: deterministic by document-digest hash (`--valPermille` per-mille), disjoint from train at the document level (fixes the old leakage where val docs also appeared in train)
   - A/B switches: `--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`; `--maxDocs N` scans only the first N general documents for quick smoke runs
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
+- `train.py --preset default|300m-deep` (300m-deep = 32 layers / FFN 3072 / QK-RMSNorm; resume validates the checkpoint config against the preset)
 - `train.py --resume checkpoints/latest.pt` resume training
-- `exportGguf.py --quant f16|q8_0|q4_0|q4_k|f32` (Q8_0 weights ~115MB, Q4_0 / Q4_K ~63MB, F16 ~220MB; Q4_K is the ggml 256-value/144-byte super-block, file_type 14 = Q4_K_S)
+- `exportGguf.py --quant f16|q8_0|q4_0|q4_k|f32` (Q8_0 weights ~115MB, Q4_0 / Q4_K ~63MB, F16 ~220MB; Q4_K is the ggml 256-value/144-byte super-block, file_type 14 = Q4_K_S; `qkNorm=True` checkpoints also write `attn_q_norm` / `attn_k_norm` and `frostmol.attention.qk_norm=1`, and `frostmol.version` derives its suffix from the real parameter count, e.g. `FrostModel-F0.1-301M`)
 - `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100` (writes `data/pref/{train,val}.jsonl` + `meta.json`)
 - `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4` (`--refCkpt` for a separate reference model; `--maxSteps` for smoke runs)
 - `exportHf.py --dtype float32|bfloat16` (default f32 preserves evaluation bit precision; cross-check threshold 1e-3, non-zero exit code if exceeded)
@@ -146,4 +155,4 @@ Full F0.1 corpus (3 × cci2 shards = 900k docs + 49,428 game QA rows); `prepareD
 - Training code: [Apache License 2.0](../LICENSE)
 - Model weights and tokenizer: [FrostMol Model License](../MODEL_LICENSE.en.md)
 
-Copyright 2026 Tsukikage-Studio / Baiye (frost-zjy)
+Copyright 2026 Tsukikage-Studio / JingYiZhang

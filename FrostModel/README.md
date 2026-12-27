@@ -20,8 +20,16 @@
 | 训练量 | 2.2B tokens（Chinchilla 20×） | 单卡 16G（RTX 5060 Ti）bf16 |
 | 推理对接 | 导出 GGUF（F16 / Q8_0）+ frostmol 架构元数据 | Fimbulvetr 零改动直接加载 |
 
+### 模型预设（`src/model.py` → `PRESETS`，`train.py --preset` 选择）
+
+| 名称 | 配置 | 参数量（tied） | 说明 |
+|---|---|---|---|
+| `default` | 12 层 · d=768 · 12 头 / 4 KV · FFN 2560 · ctx 2048 | ~114.25M | F0.1 默认规格 |
+| `300m-deep` | 32 层 · d=768 · 12 头 / 4 KV · FFN 3072 · ctx 2048 · `qkNorm=True` | 301.45M | 深瘦 + per-head QK-RMSNorm（RoPE 前按头 RMSNorm，权重 ones 初始化） |
+
 设计对齐点（与 `Tools/Fimbulvetr/src` 严格一致）：
-- 张量命名 `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … 无 QKV bias、无 QK norm、不导出 `output.weight`（tied）
+- 张量命名 `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … 无 QKV bias、不导出 `output.weight`（tied）；默认无 QK norm，`qkNorm=True` 时额外导出每层 `attn_q_norm.weight` / `attn_k_norm.weight`（长 head_dim）并写 `frostmol.attention.qk_norm=1`
+- `exportHf.py` 仅支持 `qkNorm=False` 的 checkpoint（HF Llama 无 per-head QK-Norm，遇到会明确报错并提示改用 `exportGguf.py`）
 - 权重维度 GGUF 记法 `[in, out]`，数据按 `[out, in]` 行主序
 - 预分词规则 = 内置 `PRETOK_PATTERN`，与 Fimbulvetr C++ `encodeSegment` 逐分支对齐（含缩略词、符号+字母、空白回溯等）；`mirrorPieces` 与 `regexPieces` 已用 3025 条样本比对 0 不一致
 - ChatML 模板 `<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n`，与 `main.cpp` 一致
@@ -45,16 +53,16 @@ Tools/FrostModel/
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
   makePref.py       生成 DPO 偏好对（SFT 参考回答 = chosen，SFT 采样 = rejected）
   dpo.py            DPO 对齐训练（冻结参考模型，只训策略）
-  makeTestGguf.py   生成确定性 tiny GGUF（CI / 引擎性能基准夹具）
+  makeTestGguf.py   生成确定性 tiny GGUF（CI / 性能基准 / 数值对拍夹具；支持 --arch frostmol|deepseek2、--qkNorm）
   exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
   exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
   evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装
-  selfTest.py       轻量自检（预分词正则 + 数据管线 + 模型前向 + DPO 损失）
+  selfTest.py       轻量自检（预分词正则 + 数据管线 + 模型前向 + DPO 损失 + QK-Norm/300m-deep 预设）
   scripts/setupEnv.ps1  在项目内创建 .venv 并安装 PyTorch cu128
   scripts/setupEnv.bat  同上，cmd.exe 版（纯 ASCII + CRLF）
 ```
 
-## 执行顺序（白夜手动触发）
+## 执行顺序（手动触发）
 
 ```powershell
 # 0) 环境：项目内 .venv（自动探测 py -3.9 / Python 3.9+；Blackwell sm_120 必须 cu128）
@@ -112,8 +120,9 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - val 切分：按文档摘要哈希确定性分配（`--valPermille` 千分比），与 train 文档级互斥（旧版 val 文档会同时出现在 train 的泄漏已修掉）
   - A/B 开关：`--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`；`--maxDocs N` 只扫描前 N 篇通用文档做快速试跑
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
+- `train.py --preset default|300m-deep`（300m-deep = 32 层 / FFN 3072 / QK-RMSNorm；续训时自动校验 checkpoint 配置与 preset 一致）
 - `train.py --resume checkpoints/latest.pt` 断点续训
-- `exportGguf.py --quant f32|f16|q4_0|q4_k|q8_0`（Q8_0 权重约 115MB，Q4_0 / Q4_K 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍，Q4_K 为 ggml 超块 256 值/144 字节、file_type 14 = Q4_K_S）
+- `exportGguf.py --quant f32|f16|q4_0|q4_k|q8_0`（Q8_0 权重约 115MB，Q4_0 / Q4_K 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍，Q4_K 为 ggml 超块 256 值/144 字节、file_type 14 = Q4_K_S；`qkNorm=True` 的 checkpoint 会额外写 `attn_q_norm` / `attn_k_norm` 与 `frostmol.attention.qk_norm=1`，`frostmol.version` 按实际参数量自动生成如 `FrostModel-F0.1-301M`）
 - `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100`（输出 `data/pref/{train,val}.jsonl` + `meta.json`）
 - `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4`（`--refCkpt` 可另指参考模型；`--maxSteps` 用于快速冒烟）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
@@ -146,4 +155,4 @@ F0.1 语料全量（3 × cci2 分片 90 万篇 + 游戏 QA 49,428 条），`prep
 - 训练代码：[Apache License 2.0](../LICENSE)
 - 模型权重与分词器：[FrostMol 模型许可协议](../MODEL_LICENSE.md)
 
-Copyright 2026 Tsukikage-Studio / 白夜（frost-zjy）
+Copyright 2026 Tsukikage-Studio / JingYiZhang

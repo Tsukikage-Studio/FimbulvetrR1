@@ -27,8 +27,8 @@ QUANT_BACKEND = {
     "q4_k": (GGML_Q4_K, q4_kBytes),
 }
 
-# 模型技术版本号：F0.1 = 第 0 代第 1 版（管线验证版），114M = 实际参数量级
-MODEL_VERSION = "FrostModel-F0.1-114M"
+# 模型技术版本号：F0.1 = 第 0 代第 1 版（管线验证版），后缀为实际参数量级（如 114M / 301M）
+MODEL_VERSION_PREFIX = "FrostModel-F0.1"
 
 
 def main():
@@ -54,12 +54,16 @@ def main():
     nHeadKv = int(cfg["nHeadKv"])
     nFfn = int(cfg["nFfn"])
     headDim = d // nHead
+    qkNorm = bool(cfg.get("qkNorm", False))
 
     w = GgufWriter()
     nParamsM = sum(p.numel() for n, p in sd.items() if n != "lmHead.weight") / 1e6
+    # Version suffix carries the actual parameter scale (114M / 301M) so the
+    # same exporter works for every preset, not just the default size.
+    modelVersion = "%s-%.0fM" % (MODEL_VERSION_PREFIX, nParamsM)
     w.addStr("general.architecture", "frostmol")
     w.addStr("general.name", "FrostMol-%.0fM" % nParamsM)
-    w.addStr("frostmol.version", MODEL_VERSION)
+    w.addStr("frostmol.version", modelVersion)
     w.addU32("general.file_type", FILE_TYPE[args.quant])
     w.addU32("frostmol.block_count", nLayer)
     w.addU32("frostmol.embedding_length", d)
@@ -70,6 +74,7 @@ def main():
     w.addF32("frostmol.attention.layer_norm_rms_epsilon", float(cfg["rmsEps"]))
     w.addF32("frostmol.rope.freq_base", float(cfg["ropeTheta"]))
     w.addU32("frostmol.context_length", int(cfg["ctxLen"]))
+    w.addU32("frostmol.attention.qk_norm", 1 if qkNorm else 0)
 
     w.addStr("tokenizer.ggml.model", "gpt2")
     w.addArrStr("tokenizer.ggml.tokens", tokens)
@@ -103,12 +108,17 @@ def main():
         add2D(p + "ffn_gate.weight", sd[s + "ffn.gateProj.weight"], [d, nFfn])
         add2D(p + "ffn_up.weight", sd[s + "ffn.upProj.weight"], [d, nFfn])
         add2D(p + "ffn_down.weight", sd[s + "ffn.downProj.weight"], [nFfn, d])
+        if qkNorm:
+            # Per-head QK-RMSNorm weights (length = head_dim), applied before
+            # RoPE on both q and k in the engine.
+            add1D(p + "attn_q_norm.weight", sd[s + "attn.qNorm"], headDim)
+            add1D(p + "attn_k_norm.weight", sd[s + "attn.kNorm"], headDim)
 
     w.write(args.out)
     size = Path(args.out).stat().st_size
-    print("[export] %s -> %s (%.1f MB, quant=%s, vocab=%d, params=%.2fM tied, version=%s)" % (
+    print("[export] %s -> %s (%.1f MB, quant=%s, vocab=%d, params=%.2fM tied, version=%s, qkNorm=%d)" % (
         args.ckpt, args.out, size / 1048576.0, args.quant, nVocab,
-        nParamsM, MODEL_VERSION), flush=True)
+        nParamsM, modelVersion, 1 if qkNorm else 0), flush=True)
     print("[export] 运行：fimbulvetr.exe -m %s -p \"你好\" -n 64" % args.out, flush=True)
 
 

@@ -83,11 +83,26 @@ jobs:
           python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0
           python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q4_0.gguf --quant q4_0
           python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q4_k.gguf --quant q4_k
-      - name: Host C ABI self-test (Q8_0 / Q4_K)
+          python FrostModel/makeTestGguf.py --arch frostmol --qkNorm --layers 2 --embd 64 --heads 4 --headsKv 2 --ffn 128 --ctx 64 --quant f32 --out bench-fixtures/parity-frostmol-qknorm.gguf
+          python FrostModel/makeTestGguf.py --arch deepseek2 --quant f32 --out bench-fixtures/parity-deepseek2.gguf
+      - name: Host C ABI self-test (Q8_0 / Q4_K / DeepSeek2 / fp16 KV)
         shell: bash
         run: |
           ./Fimbulvetr/${{ matrix.host }} bench-fixtures/tiny-q8_0.gguf 8
           ./Fimbulvetr/${{ matrix.host }} bench-fixtures/tiny-q4_k.gguf 8
+          ./Fimbulvetr/${{ matrix.host }} bench-fixtures/parity-deepseek2.gguf 4
+          FIMBULVETR_KV_FP16=1 ./Fimbulvetr/${{ matrix.host }} bench-fixtures/tiny-q8_0.gguf 4
+      - name: Numerical parity (numpy reference)
+        shell: bash
+        run: |
+          python Fimbulvetr/bench/parity.py --exe Fimbulvetr/${{ matrix.exe }} \
+            --model bench-fixtures/parity-frostmol-qknorm.gguf --ids 1,2,3,4,5,6,7,8
+          python Fimbulvetr/bench/parity.py --exe Fimbulvetr/${{ matrix.exe }} \
+            --model bench-fixtures/parity-deepseek2.gguf --ids 3,17,42,8,99,5,7,11
+          python Fimbulvetr/bench/parity.py --exe Fimbulvetr/${{ matrix.exe }} \
+            --model bench-fixtures/parity-deepseek2.gguf --numTokens 24 --window 8 --seed 5
+          python Fimbulvetr/bench/parity.py --exe Fimbulvetr/${{ matrix.exe }} \
+            --model bench-fixtures/parity-frostmol-qknorm.gguf --numTokens 16 --kvFp16 --tol 5e-2 --rel 5e-2
       - name: Performance benchmark
         shell: bash
         run: |
