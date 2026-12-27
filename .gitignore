@@ -10,3 +10,5 @@ export/
 *.gguf
 *.bin
 *.parquet
+# codegraph MCP keeps regenerating a stray 0-byte 'codegraph.cmd)' here
+codegraph.cmd*

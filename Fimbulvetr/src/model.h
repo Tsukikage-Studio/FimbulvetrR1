@@ -32,6 +32,8 @@ public:
     const Tokenizer& tok() const { return tok_; }
     int vocabSize() const { return cfg_.nVocab; }
     int threadCount() const { return pool_ ? pool_->threadCount() : 1; }
+    // Whether the GGUF weight payload is served from an mmap view (see GgufFile).
+    bool weightsMapped() const { return gf_.isMapped(); }
 
     // 输入一个 token（pos 从 0 递增），返回该位置 logits（长度 vocab）
     const std::vector<float>& forward(int tokenId, int pos);

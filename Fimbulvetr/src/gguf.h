@@ -1,6 +1,9 @@
 ﻿#pragma once
-// GGUF v3 解析：整文件读入内存，解析元数据 KV 与张量信息表（只读）
+// GGUF v3 解析：权重区优先 mmap 只读映射（不拷贝整文件，页按需调入并由 OS
+// 页缓存共享，加载耗时与峰值 RSS 不随模型大小线性增长），映射失败或
+// FIMBULVETR_NO_MMAP=1 时回退为整文件读入；解析元数据 KV 与张量信息表（只读）
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -29,6 +32,11 @@ struct GgufValue {
 
 class GgufFile {
 public:
+    GgufFile() = default;
+    ~GgufFile();
+    GgufFile(const GgufFile&) = delete;
+    GgufFile& operator=(const GgufFile&) = delete;
+
     void load(const std::string& path);
 
     bool hasKey(const std::string& k) const { return kv_.count(k) != 0; }
@@ -45,13 +53,27 @@ public:
     const GgufTensor& tensor(const std::string& name) const;
     const std::map<std::string, GgufTensor>& tensors() const { return tensors_; }
 
-    const uint8_t* tensorData(const GgufTensor& t) const { return data_.data() + dataOffset_ + t.offset; }
+    // Points into the file mapping (mmap) or into the fallback heap copy.
+    const uint8_t* tensorData(const GgufTensor& t) const { return data_ + dataOffset_ + t.offset; }
     const std::string& architecture() const { return arch_; }
-    size_t fileSize() const { return data_.size(); }
+    size_t fileSize() const { return size_; }
+    // True when the payload lives in an OS file mapping instead of a heap copy.
+    // Exposed so the CLI can log which load path was taken and A/B checks can
+    // prove the fallback actually ran when FIMBULVETR_NO_MMAP=1.
+    bool isMapped() const { return mapped_; }
 
 private:
-    std::vector<uint8_t> data_;
+    const uint8_t* data_ = nullptr; // mapped view or owned_ buffer
+    size_t size_ = 0;
     size_t dataOffset_ = 0;
+    std::vector<uint8_t> owned_; // fallback only: whole-file copy
+    bool mapped_ = false;
+#ifdef _WIN32
+    void* fileHandle_ = nullptr; // HANDLE from CreateFile*
+    void* mapHandle_ = nullptr;  // HANDLE from CreateFileMapping*
+#else
+    int fd_ = -1;
+#endif
     std::map<std::string, GgufValue> kv_;
     std::map<std::string, GgufTensor> tensors_;
     std::string arch_;

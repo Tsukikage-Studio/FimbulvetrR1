@@ -291,10 +291,11 @@ int main(int argc, char** argv) {
         auto t1 = std::chrono::steady_clock::now();
         const ModelConfig& cfg = model.cfg();
         fprintf(stderr,
-                "[load] %.2fs threads=%d simd=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nFfn=%d headDim=%d ctx=%d tied=%d\n",
+                "[load] %.2fs threads=%d simd=%s via=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nFfn=%d headDim=%d ctx=%d tied=%d\n",
                 std::chrono::duration<double>(t1 - t0).count(), model.threadCount(),
-                kernels::avx2Enabled() ? "avx2" : "scalar", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
-                cfg.nHead, cfg.nHeadKv, cfg.nFfn, cfg.headDim, cfg.nCtx, cfg.tieWordEmbeddings ? 1 : 0);
+                kernels::avx2Enabled() ? "avx2" : "scalar", model.weightsMapped() ? "mmap" : "read", cfg.nVocab,
+                cfg.nLayer, cfg.nEmbd, cfg.nHead, cfg.nHeadKv, cfg.nFfn, cfg.headDim, cfg.nCtx,
+                cfg.tieWordEmbeddings ? 1 : 0);
 
         const Tokenizer& tok = model.tok();
 

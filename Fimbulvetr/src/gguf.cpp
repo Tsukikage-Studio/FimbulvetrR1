@@ -1,12 +1,94 @@
 ﻿#include "gguf.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 
 #include "quant.h"
 
+#ifdef _WIN32
+// Keep windows.h from defining min/max macros that would break std:: usages
+// in this translation unit.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace {
+
+#ifdef _WIN32
+// Map the whole GGUF file read-only. Returns false on any failure so the
+// caller can fall back to a whole-file read (keeps loading resilient on
+// filesystems where mapping is unsupported or address space is tight).
+bool mapFileReadOnly(const std::string& path, const uint8_t** data, size_t* size, void** fileHandle,
+                     void** mapHandle) {
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    // Paths arrive as UTF-8 (CLI converts wide argv to UTF-8), so prefer the
+    // wide API; fall back to the ANSI API if the bytes are not valid UTF-8.
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), nullptr, 0);
+    if (wlen > 0) {
+        std::wstring wpath((size_t)wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), wpath.data(), wlen);
+        fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    } else {
+        fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (fh == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(fh, &li) || li.QuadPart <= 0) {
+        CloseHandle(fh);
+        return false;
+    }
+    HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) {
+        CloseHandle(fh);
+        return false;
+    }
+    void* view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!view) {
+        CloseHandle(mh);
+        CloseHandle(fh);
+        return false;
+    }
+    *fileHandle = fh;
+    *mapHandle = mh;
+    *data = static_cast<const uint8_t*>(view);
+    *size = (size_t)li.QuadPart;
+    return true;
+}
+#else
+bool mapFileReadOnly(const std::string& path, const uint8_t** data, size_t* size, int* fd) {
+    int f = ::open(path.c_str(), O_RDONLY);
+    if (f < 0) return false;
+    struct stat st{};
+    if (fstat(f, &st) != 0 || st.st_size <= 0) {
+        ::close(f);
+        return false;
+    }
+    void* view = ::mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+    if (view == MAP_FAILED) {
+        ::close(f);
+        return false;
+    }
+    *fd = f;
+    *data = static_cast<const uint8_t*>(view);
+    *size = (size_t)st.st_size;
+    return true;
+}
+#endif
 
 struct Reader {
     const uint8_t* p = nullptr;
@@ -77,17 +159,55 @@ void readKvValue(Reader& r, GgufValue& v) {
 
 } // namespace
 
+GgufFile::~GgufFile() {
+    if (!mapped_) return;
+#ifdef _WIN32
+    if (data_) UnmapViewOfFile(data_);
+    if (mapHandle_) CloseHandle(static_cast<HANDLE>(mapHandle_));
+    if (fileHandle_) CloseHandle(static_cast<HANDLE>(fileHandle_));
+#else
+    if (data_ && size_ > 0) ::munmap(const_cast<uint8_t*>(data_), size_);
+    if (fd_ >= 0) ::close(fd_);
+#endif
+}
+
 void GgufFile::load(const std::string& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) throw std::runtime_error("无法打开模型文件: " + path);
-    std::streamsize sz = f.tellg();
-    f.seekg(0);
-    data_.resize((size_t)sz);
-    if (!f.read(reinterpret_cast<char*>(data_.data()), sz)) throw std::runtime_error("读取模型文件失败: " + path);
+    // Legacy fallback: read the whole file into a heap buffer. Used when
+    // mapping is disabled for A/B (FIMBULVETR_NO_MMAP=1) or fails.
+    auto readWholeFile = [&]() {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f) throw std::runtime_error("无法打开模型文件: " + path);
+        std::streamsize sz = f.tellg();
+        if (sz < 0) throw std::runtime_error("读取模型文件失败: " + path);
+        f.seekg(0);
+        owned_.resize((size_t)sz);
+        if (sz > 0 && !f.read(reinterpret_cast<char*>(owned_.data()), sz)) {
+            throw std::runtime_error("读取模型文件失败: " + path);
+        }
+        data_ = owned_.data();
+        size_ = owned_.size();
+        mapped_ = false;
+    };
+
+    // FIMBULVETR_NO_MMAP=1 forces the heap-copy path for A/B comparisons.
+    const bool noMmap = std::getenv("FIMBULVETR_NO_MMAP") != nullptr;
+    bool mapped = false;
+    if (!noMmap) {
+#ifdef _WIN32
+        mapped = mapFileReadOnly(path, &data_, &size_, &fileHandle_, &mapHandle_);
+#else
+        mapped = mapFileReadOnly(path, &data_, &size_, &fd_);
+#endif
+    }
+    if (mapped) {
+        mapped_ = true;
+    } else {
+        readWholeFile();
+    }
 
     Reader r;
-    r.p = data_.data();
-    r.n = data_.size();
+    r.p = data_;
+    r.n = size_;
 
     uint32_t magic = r.read<uint32_t>();
     if (magic != 0x46554747u) throw std::runtime_error("不是 GGUF 文件（magic 不匹配）");
@@ -127,12 +247,12 @@ void GgufFile::load(const std::string& path) {
     if (it != kv_.end()) align = (uint32_t)it->second.u;
     if (align == 0) align = 32;
     size_t off = (r.pos + align - 1) / align * align;
-    if (off > data_.size()) throw std::runtime_error("GGUF 数据区偏移越界");
+    if (off > size_) throw std::runtime_error("GGUF 数据区偏移越界");
     dataOffset_ = off;
 
     // 校验每个张量数据区不越界
     for (const auto& [name, t] : tensors_) {
-        if (dataOffset_ + t.offset + t.nBytes > data_.size())
+        if (dataOffset_ + t.offset + t.nBytes > size_)
             throw std::runtime_error("张量数据越界: " + name);
     }
 
