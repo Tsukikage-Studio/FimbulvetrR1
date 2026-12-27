@@ -36,6 +36,7 @@
 
 ## 5. 商业授权联系方式
 
+- 邮箱：<asen246@qq.com>
 - GitHub 组织：<https://github.com/Tsukikage-Studio>
 - 项目仓库：<https://github.com/Tsukikage-Studio/FimbulvetrR1>
 
