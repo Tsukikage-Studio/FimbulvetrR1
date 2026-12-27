@@ -19,6 +19,7 @@
 | 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
 | 批量 prefill（prompt 只算一次 lm_head）+ prefix KV cache（--chat 逐轮增量） | 🟢 已跑通（A/B 输出逐字一致） |
 | Q4_0 导出器（`exportGguf.py --quant q4_0`，与 quant.h 逐位对拍） | 🟢 已跑通 |
+| mmap 只读映射权重加载（不拷贝整文件、按需分页、多进程共享页缓存） | 🟢 已跑通（`FIMBULVETR_NO_MMAP=1` 回退整文件读入，A/B 输出逐字一致） |
 
 ## 构建
 
@@ -136,7 +137,7 @@ int main(void) {
 
 | 文件 | 职责 |
 |---|---|
-| `src/gguf.h/.cpp` | GGUF v3 解析：元数据 KV、张量信息表、数据区定位 |
+| `src/gguf.h/.cpp` | GGUF v3 解析：元数据 KV、张量信息表、数据区定位；权重区优先 mmap 只读映射（失败或 `FIMBULVETR_NO_MMAP=1` 回退整文件读入） |
 | `src/quant.h` | Q8_0 / Q4_0 / F16 / F32 标量点积与反量化（fp16→fp32 位运算），`ggmlDotRow` 分派 |
 | `src/kernels.h/.cpp` | 运行期 AVX2+FMA+F16C 检测与分派、向量点积/加权累加 |
 | `src/kernelsAvx2.cpp` | AVX2 内核：Q8_0 / Q4_0 / F16 / F32 行点积与注意力向量运算（`/arch:AVX2` 单独编译） |
@@ -151,6 +152,7 @@ int main(void) {
 - 解码 ≈ 130-145 tok/s；14 token prompt 冷启动 prefill ≈ 0.13 s
 - `--chat` prefix KV 增量：第 3 轮 prefill 113 tok 全量 0.63 s → 增量 18 tok 0.11 s（约 5.7x，随历史变长继续拉大）；`FIMBULVETR_NO_PREFIX_KV=1` 可关掉复用做 A/B，输出逐字一致
 - Q4_0（62.9MB vs Q8_0 117MB）：解码约 151 tok/s（较 Q8_0 的 137 tok/s 提升，带宽减半所致）
+- mmap 加载：117MB Q8_0 加载 0.12–0.14s → 0.02–0.03s（不再整文件拷进堆，页按需缺页带入并由 OS 页缓存共享，收益随权重规模放大）；`FIMBULVETR_NO_MMAP=1` 回退整文件读入做 A/B，`[load]` 日志 `via=mmap|read` 可确认实际路径
 - 工程化：`/W4` 零警告；ASan（Debug）下宿主自验 + 内核自检 + 多轮对话全绿；`host_selftest` 纯 C 宿主覆盖全 ABI（fvCreate/Encode 两段式/Forward 生成环/Decode 两段式/Reset 确定性重放/错误路径/Destroy）
 
 ## 限制
