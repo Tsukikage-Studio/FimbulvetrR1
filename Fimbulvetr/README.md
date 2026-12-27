@@ -156,5 +156,7 @@ P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 导
 
 ## 许可证
 
-本项目采用 [MIT License](../LICENSE) 开源。
-Copyright (c) 2026 frost-zjy
+- 引擎代码：[Apache License 2.0](../LICENSE)
+- 模型权重与分词器（`frostmol-*.gguf`）：[FrostMol 模型许可协议](../MODEL_LICENSE.md)
+
+Copyright 2026 Tsukikage-Studio / 白夜（frost-zjy）

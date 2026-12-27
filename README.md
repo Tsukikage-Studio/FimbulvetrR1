@@ -3,6 +3,8 @@
 > 名字取自北欧神话 **Fimbulvetr（芬布尔之冬）**：诸神黄昏降临前先冻住整个世界的严冬。
 > 人格名 **霜月（Shimotsuki）** 来自 CLI 聊天模式下 AI 的默认显示名，可用 `--name` 覆盖。
 
+> **定位**：开源版面向研究、教学与全链路技术自证；企业级能力、托管 API 与商业权重另行授权（见 [MODEL_LICENSE.md](MODEL_LICENSE.md)）。
+
 **FrostMol-110M 自研大模型全链路**：分词器 → 预训练 → SFT → GGUF 导出 → 本地 CPU 推理，全部在项目内实现，零外部推理框架依赖。
 
 ## 仓库结构
@@ -74,5 +76,7 @@ Fimbulvetr\build\Release\fimbulvetr.exe --selftest
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE) 开源。
-Copyright (c) 2026 frost-zjy
+- 代码（`Fimbulvetr/`、`FrostModel/` 及脚本）：[Apache License 2.0](LICENSE)
+- 模型权重与分词器：[FrostMol 模型许可协议](MODEL_LICENSE.md)（研究、教学、个人非商业免费；商业 API 与产品集成需另行授权）
+
+Copyright 2026 Tsukikage-Studio / 白夜（frost-zjy）
