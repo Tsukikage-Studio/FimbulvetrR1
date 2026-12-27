@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""把 checkpoint 导出为 FrostAI 可直接加载的 GGUF（frostmol 架构标签 + FrostAI 期望的张量命名/维度）。
+"""把 checkpoint 导出为 Fimbulvetr 可直接加载的 GGUF（frostmol 架构标签 + Fimbulvetr 期望的张量命名/维度）。
 
 用法：
   python exportGguf.py --ckpt checkpoints/pretrain.pt --out export/frostmol-114m-f16.gguf --quant f16
@@ -103,7 +103,7 @@ def main():
     print("[export] %s -> %s (%.1f MB, quant=%s, vocab=%d, params=%.2fM tied, version=%s)" % (
         args.ckpt, args.out, size / 1048576.0, args.quant, nVocab,
         nParamsM, MODEL_VERSION), flush=True)
-    print("[export] 运行：frostai.exe -m %s -p \"你好\" -n 64" % args.out, flush=True)
+    print("[export] 运行：fimbulvetr.exe -m %s -p \"你好\" -n 64" % args.out, flush=True)
 
 
 if __name__ == "__main__":

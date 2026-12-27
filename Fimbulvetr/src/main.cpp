@@ -1,4 +1,4 @@
-﻿// FrostAI P0：纯 C++ 本地大模型推理 CLI
+﻿// Fimbulvetr P0：纯 C++ 本地大模型推理 CLI
 // 用法见 usage()
 
 #include <algorithm>
@@ -57,16 +57,17 @@ void initUtf8Args() {
 
 void usage() {
     printf(
-        "FrostAI —— 自研大模型本地推理引擎（GGUF / FrostMol / Q8_0）\n"
+        "Fimbulvetr（芬布尔之冬）—— 自研大模型本地推理引擎（GGUF / FrostMol / Q8_0）\n"
         "\n"
         "用法:\n"
-        "  frostai -m <model.gguf> -p \"<prompt>\" [选项]\n"
-        "  frostai -m <model.gguf> --chat       交互式多轮对话\n"
+        "  fimbulvetr -m <model.gguf> -p \"<prompt>\" [选项]\n"
+        "  fimbulvetr -m <model.gguf> --chat       交互式多轮对话\n"
         "\n"
         "选项:\n"
         "  -m, --model <path>     GGUF 模型路径（必填）\n"
         "  -p, --prompt <text>    输入提示词\n"
         "  -i, --chat             交互式多轮对话（读 stdin，/exit 退出，/reset 清空）\n"
+        "      --name <text>      交互对话中 AI 的显示名（默认 霜月）\n"
         "  -n, --max-tokens <N>   最多生成 token 数（默认 128）\n"
         "      --temp <F>         采样温度，0 为贪心（默认 0.7）\n"
         "      --top-k <N>        top-k 采样（默认 40）\n"
@@ -240,6 +241,7 @@ int main(int argc, char** argv) {
     std::string systemOverride;
     bool systemOverrideSet = false;
     bool chatMode = false;
+    std::string chatName = "霜月";
 
     for (int i = 1; i < (int)args.size(); i++) {
         std::string a = args[(size_t)i];
@@ -261,6 +263,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = (uint64_t)strtoull(need("--seed").c_str(), nullptr, 10);
         else if (a == "--raw") rawMode = true;
         else if (a == "-i" || a == "--chat") chatMode = true;
+        else if (a == "--name") chatName = need("--name");
         else if (a == "--system") { systemOverride = need("--system"); systemOverrideSet = true; }
         else if (a == "--tokenize") tokenizeMode = true;
         else if (a == "--selftest") selfTestMode = true;
@@ -323,8 +326,8 @@ int main(int argc, char** argv) {
             std::vector<ChatTurn> hist;
             std::mt19937_64 chatRng(seed);
             const int stopId = tok.imEndId;
-            printf("FrostAI 交互对话（模型: %s）\n命令: /exit 退出  /reset 清空会话  /help 帮助\n",
-                   modelPath.c_str());
+            printf("%s · Fimbulvetr 本地对话（模型: %s）\n命令: /exit 退出  /reset 清空会话  /help 帮助\n",
+                   chatName.c_str(), modelPath.c_str());
             for (;;) {
                 printf("\n你> ");
                 fflush(stdout);
@@ -377,7 +380,7 @@ int main(int argc, char** argv) {
                     pos++;
                 }
                 auto tgPre = std::chrono::steady_clock::now();
-                printf("AI> ");
+                printf("%s> ", chatName.c_str());
                 fflush(stdout);
                 std::string answer;
                 int gen = 0;

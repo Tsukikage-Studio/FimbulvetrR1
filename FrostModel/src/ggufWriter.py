@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """极简 GGUF v3 写出器：支持 u32 / f32 / string / string 数组 / i32 数组元数据，张量支持 F32 / F16 / Q8_0。
 
-布局与 FrostAI src/gguf.cpp 解析器一致：
+布局与 Fimbulvetr src/gguf.cpp 解析器一致：
   张量 dims 按逻辑逆序存放（dims[0]=输入维=ne0），权重矩阵按 [out, in] 行主序存放。
 """
 import struct

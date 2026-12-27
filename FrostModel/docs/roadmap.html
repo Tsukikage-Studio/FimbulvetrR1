@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>FrostModel × FrostAI — 生产力助手路线图</title>
+<title>FrostModel × Fimbulvetr — 生产力助手路线图</title>
 <style>
   :root {
     --bg: #0b1220;
@@ -92,8 +92,8 @@
 <div class="wrap">
 
 <header>
-  <h1>FrostModel × FrostAI — 生产力助手路线图</h1>
-  <div class="sub">训练侧（FrostModel）与推理侧（FrostAI）全链路自研 · 从技术自证到生产力助手</div>
+  <h1>FrostModel × Fimbulvetr — 生产力助手路线图</h1>
+  <div class="sub">训练侧（FrostModel）与推理侧（Fimbulvetr）全链路自研 · 从技术自证到生产力助手</div>
   <div class="verchip">当前版本：FrostModel-F0.1-114M（GGUF 键 frostmol.version）</div>
 </header>
 
@@ -110,7 +110,7 @@
   <div class="d2">规模 20%</div>
   <div class="d3">架构 10%</div>
 </div>
-<div class="legend">生产力助手的差距构成：指令/预训练数据的规模·质量·多样性是主战场；参数规模其次；架构（LLaMA 风格 + GQA + SwiGLU）早已收敛、不是瓶颈。现有 FrostModel 管线和 FrostAI 引擎骨架已及格，路径是<b>放大</b>而非推翻。</div>
+<div class="legend">生产力助手的差距构成：指令/预训练数据的规模·质量·多样性是主战场；参数规模其次；架构（LLaMA 风格 + GQA + SwiGLU）早已收敛、不是瓶颈。现有 FrostModel 管线和 Fimbulvetr 引擎骨架已及格，路径是<b>放大</b>而非推翻。</div>
 
 <h2>二、阶段规划总览</h2>
 <table>
@@ -159,7 +159,7 @@
   <li><b>数据配方是大头</b>：<code>downloadData.py</code> 增加代码语料（the-stack-dedup 采样、开源仓库代码，占比 20–30%）+ 更多中文通用分片。</li>
   <li><code>prepareData.py</code> 前置<b>去重 / 质量过滤</b>（MinHash 去重 + 规则过滤）。1B 干净数据 &gt; 3B 脏数据。</li>
   <li><code>sft.py</code>：指令数据扩到 20–50 万对、多任务混合（对话 / 代码 / 摘要 / 改写）；用大模型对自有语料批量蒸馏 QA 对。</li>
-  <li><b>定位</b>：证明管线可扩 + 给 FrostAI 提供 0.5B 级测试权重，不是生产力终点。</li>
+  <li><b>定位</b>：证明管线可扩 + 给 Fimbulvetr 提供 0.5B 级测试权重，不是生产力终点。</li>
 </ul>
 </div>
 
@@ -169,7 +169,7 @@
   <li>思路转变：<b>不从零预训练 1.5B</b>（16G 卡装不下全参 AdamW，从零训也不经济），拿开源基座做<b>继续预训练 + 全量 SFT</b>。</li>
   <li>继续预训练：自有领域语料（游戏、代码）+ 通用中文，LoRA 或 8-bit 优化器，16G 卡可跑。</li>
   <li>SFT：<code>sft.py</code> 直接复用，重点堆指令数据质量与覆盖。</li>
-  <li><code>exportGguf.py</code>：适配基座架构的 GGUF 导出（张量命名不同）；FrostAI 侧加对应架构标签——引擎已支持「结构声明全来自 GGUF」，改造成本低。</li>
+  <li><code>exportGguf.py</code>：适配基座架构的 GGUF 导出（张量命名不同）；Fimbulvetr 侧加对应架构标签——引擎已支持「结构声明全来自 GGUF」，改造成本低。</li>
   <li><b>自研叙事自洽</b>：数据管线 + 分词器 + 训练代码 + 推理引擎全自研，基座只是底座。</li>
 </ul>
 </div>
@@ -182,7 +182,7 @@
 </ul>
 </div>
 
-<h2>四、FrostAI 推理侧：配合生产力体验要补的</h2>
+<h2>四、Fimbulvetr 推理侧：配合生产力体验要补的</h2>
 <table>
   <tr><th>能力</th><th>状态</th><th>为什么重要</th></tr>
   <tr><td>批量 prefill + prefix KV cache</td><td>P1 规划</td><td>多轮对话不重算 prompt，首字延迟秒级→毫秒级。<b>「助手体验」与「玩具」的分水岭</b></td></tr>
@@ -210,7 +210,7 @@
 </table>
 
 <div class="footer">
-  FrostModel-F0.1-114M · 训练侧见 <a href="../README.md">FrostModel/README.md</a> · 推理侧见 <a href="../../FrostAI/README.md">FrostAI/README.md</a><br>
+  FrostModel-F0.1-114M · 训练侧见 <a href="../README.md">FrostModel/README.md</a> · 推理侧见 <a href="../../Fimbulvetr/README.md">Fimbulvetr/README.md</a><br>
   每阶段 ModelConfig 具体参数以 <code>src/model.py</code> 为唯一真相源；本文档为路线规划，实测数据训练后回填。
 </div>
 

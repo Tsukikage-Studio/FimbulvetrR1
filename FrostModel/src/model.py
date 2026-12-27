@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """FrostMol 模型：LLaMA 风格 decoder-only（RMSNorm / rotate-half RoPE / GQA / SwiGLU / 共享词嵌入）。
 
-张量布局与 FrostAI C++ 引擎的前向严格对齐：
+张量布局与 Fimbulvetr C++ 引擎的前向严格对齐：
   - 无 QKV bias、无 QK norm、tie word embeddings（不导出 output.weight）
   - RoPE: rotate_half 形式，theta 取 ropeTheta
   - 注意力缩放 1/sqrt(headDim)，GQA 按 h -> h // nRep 分组

@@ -4,7 +4,7 @@
 > 演进规划：[docs/roadmap.html](docs/roadmap.html) — 从技术自证到生产力助手的分阶段路线图（网页版）
 
 从零训练一个 ~114M 参数的 decoder-only 语言模型（自训 BPE 32k 分词器 → 预训练 → SFT → 导出 GGUF），
-产物直接喂给自研 C++ 推理引擎 **FrostAI**（`Tools/FrostAI`）在端侧跑，形成「训练 + 推理全链路自研」闭环。
+产物直接喂给自研 C++ 推理引擎 **Fimbulvetr**（`Tools/Fimbulvetr`）在端侧跑，形成「训练 + 推理全链路自研」闭环。
 
 ## 规格（ModelConfig 默认值）
 
@@ -13,15 +13,15 @@
 | 架构 | LLaMA 风格 decoder-only | RMSNorm / rotate-half RoPE / GQA / SwiGLU / 共享词嵌入 |
 | 参数 | ~114M（tied embed） | 12 层 · d=768 · 12 头 · KV 4 头 · FFN 2560 · vocab 32000 |
 | 上下文 | 2048 | ropeTheta = 10000 |
-| 分词器 | 自训 BPE 32k（中文 + 代码 + 游戏语料） | 预分词正则与 FrostAI C++ 逐条对齐 |
+| 分词器 | 自训 BPE 32k（中文 + 代码 + 游戏语料） | 预分词正则与 Fimbulvetr C++ 逐条对齐 |
 | 语料 | chinese-fineweb-edu(cci2) + 游戏攻略 QA | 约 88% 通用 / 12% 游戏领域（QA 重复 3 轮） |
 | 训练量 | 2.2B tokens（Chinchilla 20×） | 单卡 16G（RTX 5060 Ti）bf16 |
-| 推理对接 | 导出 GGUF（F16 / Q8_0）+ frostmol 架构元数据 | FrostAI 零改动直接加载 |
+| 推理对接 | 导出 GGUF（F16 / Q8_0）+ frostmol 架构元数据 | Fimbulvetr 零改动直接加载 |
 
-设计对齐点（与 `Tools/FrostAI/src` 严格一致）：
+设计对齐点（与 `Tools/Fimbulvetr/src` 严格一致）：
 - 张量命名 `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … 无 QKV bias、无 QK norm、不导出 `output.weight`（tied）
 - 权重维度 GGUF 记法 `[in, out]`，数据按 `[out, in]` 行主序
-- 预分词规则 = 内置 `PRETOK_PATTERN`，与 FrostAI C++ `encodeSegment` 逐分支对齐（含缩略词、符号+字母、空白回溯等）；`mirrorPieces` 与 `regexPieces` 已用 3025 条样本比对 0 不一致
+- 预分词规则 = 内置 `PRETOK_PATTERN`，与 Fimbulvetr C++ `encodeSegment` 逐分支对齐（含缩略词、符号+字母、空白回溯等）；`mirrorPieces` 与 `regexPieces` 已用 3025 条样本比对 0 不一致
 - ChatML 模板 `<|im_start|>user\n…<|im_end|>\n<|im_start|>assistant\n`，与 `main.cpp` 一致
 
 ## 目录
@@ -30,7 +30,7 @@
 Tools/FrostModel/
   src/
     tok.py          预分词正则 / 字节映射 / BPE 训练 / GGUF 词表元数据提取
-    model.py        模型定义 + ModelConfig（与 FrostAI 前向对齐）
+    model.py        模型定义 + ModelConfig（与 Fimbulvetr 前向对齐）
     data.py         uint16 memmap 数据集
     corpus.py       游戏 CSV / parquet 语料读取
     ggufWriter.py   GGUF v3 写出器（F32 / F16 / Q8_0）
@@ -39,7 +39,7 @@ Tools/FrostModel/
   prepareData.py    编码语料 → data/tokens/train.bin + val.bin + meta.json
   train.py          预训练主循环（续训 / 验证 / best）
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
-  exportGguf.py     导出 FrostAI 可加载的 GGUF
+  exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
   exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
   evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装
   selfTest.py       轻量自检（预分词正则 + 模型前向）
@@ -77,9 +77,9 @@ $py = ".venv\Scripts\python.exe"
 # 6) SFT（约 30 分钟）
 & $py sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt
 
-# 7) 导出 GGUF 并交给 FrostAI 推理
+# 7) 导出 GGUF 并交给 Fimbulvetr 推理
 & $py exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
-Tools\FrostAI\build\Release\frostai.exe -m Tools\FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "你好，介绍一下你自己" -n 64
+Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmol-110m-sft-q8_0.gguf -p "你好，介绍一下你自己" -n 64
 
 # 8) 导出 HF Llama 格式（transformers / vLLM / lm-eval 直接加载；自带与自研前向的逐点数值对拍）
 & $py exportHf.py --ckpt checkpoints/sft.pt --out export/hf-sft
@@ -104,4 +104,4 @@ Tools\FrostAI\build\Release\frostai.exe -m Tools\FrostModel\export\frostmol-110m
 
 - 训练日志里的 `val loss`：0.5B 量级的小模型 2.2B tokens 后 loss 大致落在 2.6~3.2（32k 中文词表），生成能成句但不保证事实正确；这是「纯技术自证 demo」的预期水位。
 - 模型权重、token bin、data/raw 都在本目录下（`data/`、`checkpoints/`、`export/`），不入 P4，仅本地/演示使用。
-- 推理侧无需改动：FrostAI 读 GGUF 的 `general.architecture=frostmol` 那套元数据，本导出器已按 `gguf.cpp` / `model.cpp` / `tokenizer.cpp` 逐字段对齐。
+- 推理侧无需改动：Fimbulvetr 读 GGUF 的 `general.architecture=frostmol` 那套元数据，本导出器已按 `gguf.cpp` / `model.cpp` / `tokenizer.cpp` 逐字段对齐。

@@ -19,7 +19,7 @@ namespace kernels {
 namespace {
 
 bool detectAvx2() {
-    if (std::getenv("FROSTAI_NO_AVX2") != nullptr) return false; // 用于 A/B 验证与兜底
+    if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false; // 用于 A/B 验证与兜底
 #if defined(_MSC_VER)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);

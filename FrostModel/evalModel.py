@@ -62,7 +62,7 @@ def evalPerplexity(model, valPath, seqLen, batchSize, device, maxWindows=0):
 
 @torch.no_grad()
 def greedyChat(model, tok, prompt, maxTokens, device):
-    # Minimal ChatML greedy decode, mirroring FrostAI main.cpp assembly.
+    # Minimal ChatML greedy decode, mirroring Fimbulvetr main.cpp assembly.
     eotId = tok.token_to_id("<|endoftext|>")
     imEndId = tok.token_to_id("<|im_end|>")
     ids = tok.encode("<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n",

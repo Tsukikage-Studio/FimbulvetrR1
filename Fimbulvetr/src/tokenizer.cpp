@@ -191,7 +191,7 @@ void Tokenizer::bpeEncode(const std::string& raw, std::vector<int>& out) const {
         syms.push_back(std::move(s));
     }
     if (syms.empty()) return;
-    const bool dbg = getenv("FROSTAI_TOKDBG") != nullptr;
+    const bool dbg = getenv("FIMBULVETR_TOKDBG") != nullptr;
     if (dbg) {
         fprintf(stderr, "[bpe] piece:");
         for (unsigned char b : raw) fprintf(stderr, " %02X", b);

@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
 """在语料抽样上自训 BPE 分词器（vocab 默认 32000）。
 
-预分词规则与 FrostAI C++ Tokenizer 完全一致（见 src/tok.py PRETOK_PATTERN）。
+预分词规则与 Fimbulvetr C++ Tokenizer 完全一致（见 src/tok.py PRETOK_PATTERN）。
 """
 import argparse
 import sys

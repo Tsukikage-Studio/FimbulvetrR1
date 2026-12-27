@@ -1,4 +1,6 @@
-# FrostAI
+# Fimbulvetr（芬布尔之冬）
+
+> 名字取自北欧神话 **Fimbulvetr（芬布尔之冬）**：诸神黄昏降临前先冻住整个世界的严冬。`fimbulvetr.exe` 可简称 `fimbul`。
 
 自研大模型 FrostMol 的本地 CPU 推理引擎（纯 C++20，零第三方依赖）。
 
@@ -11,7 +13,7 @@
 |---|---|
 | GGUF v3 解析、稠密 Transformer 前向（GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm） | 🟢 已跑通 |
 | Q8_0 / Q4_0 / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6） |
-| `frostai_core` 静态库拆分 + `frostai.h` 纯 C ABI | 🟡 库已随 Release 构建产出，C ABI 宿主嵌入自验待做 |
+| `fimbulvetr_core` 静态库拆分 + `fimbulvetr.h` 纯 C ABI | 🟡 库已随 Release 构建产出，C ABI 宿主嵌入自验待做 |
 | 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
 | prefix KV cache / 批量 prefill / Q4_0 导出器 | 🔴 P1 规划 |
 
@@ -22,9 +24,9 @@ cmake -G "Visual Studio 17 2022" -A x64 -B build
 cmake --build build --config Release
 ```
 
-产物：`build/Release/frostai.exe`（CLI）与 `build/Release/frostai_core.lib`（静态库）。
+产物：`build/Release/fimbulvetr.exe`（CLI）与 `build/Release/fimbulvetr_core.lib`（静态库）。
 
-引擎逻辑全部收在 `frostai_core`，对外稳定边界是纯 C ABI 头 `src/frostai.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FROSTAI_NO_AVX2=1` 可强制标量做 A/B。
+引擎逻辑全部收在 `fimbulvetr_core`，对外稳定边界是纯 C ABI 头 `src/fimbulvetr.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FIMBULVETR_NO_AVX2=1` 可强制标量做 A/B。
 
 架构约定、语言边界与 P0/P1/P2 里程碑见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
 
@@ -32,22 +34,22 @@ cmake --build build --config Release
 
 ```bash
 # 单轮对话（按 GGUF 内嵌 chat_template 组装；自研模型为 ChatML）
-frostai.exe -m export\frostmol-110m-sft-q8_0.gguf -p "你好" -n 128 --temp 0.7
+fimbulvetr.exe -m export\frostmol-110m-sft-q8_0.gguf -p "你好" -n 128 --temp 0.7
 
 # 自定义 system 提示
-frostai.exe -m <model.gguf> -p "你好" --system "You are a helpful assistant."
+fimbulvetr.exe -m <model.gguf> -p "你好" --system "You are a helpful assistant."
 
 # 贪心解码（确定性）
-frostai.exe -m <model.gguf> -p "你好" --temp 0
+fimbulvetr.exe -m <model.gguf> -p "你好" --temp 0
 
 # 只分词 + 往返校验
-frostai.exe -m <model.gguf> --tokenize -p "你好，世界"
+fimbulvetr.exe -m <model.gguf> --tokenize -p "你好，世界"
 
 # 纯续写（不套模板）
-frostai.exe -m <model.gguf> -p "Once upon a time" --raw
+fimbulvetr.exe -m <model.gguf> -p "Once upon a time" --raw
 
 # 内核数值自检（AVX2 vs 标量，无需模型）
-frostai.exe --selftest
+fimbulvetr.exe --selftest
 ```
 
 | 参数 | 说明 | 默认 |
@@ -68,35 +70,35 @@ frostai.exe --selftest
 ## 用法（C ABI，宿主嵌入）
 
 ```c
-#include "frostai.h"
+#include "fimbulvetr.h"
 #include <stdio.h>
 
 int main(void) {
     char err[256];
-    FaContext* ctx = faCreate("export/frostmol-110m-sft-q8_0.gguf", 16, 2048, err, sizeof err);
+    FvContext* ctx = fvCreate("export/frostmol-110m-sft-q8_0.gguf", 16, 2048, err, sizeof err);
     if (!ctx) { fprintf(stderr, "load failed: %s\n", err); return 1; }
 
     int ids[256];
-    int n = faEncode(ctx, "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n", 1, ids, 256);
-    if (n <= 0 || n > 256) { faDestroy(ctx); return 1; }
+    int n = fvEncode(ctx, "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n", 1, ids, 256);
+    if (n <= 0 || n > 256) { fvDestroy(ctx); return 1; }
 
     const float* logits = NULL;
-    for (int i = 0; i < n; i++) logits = faForward(ctx, ids[i], i);
+    for (int i = 0; i < n; i++) logits = fvForward(ctx, ids[i], i);
 
     int best = 0;
-    for (int i = 1; i < faVocabSize(ctx); i++) if (logits[i] > logits[best]) best = i;
+    for (int i = 1; i < fvVocabSize(ctx); i++) if (logits[i] > logits[best]) best = i;
 
     char out[256];
-    int len = faDecode(ctx, &best, 1, 1, out, (int)sizeof out);
+    int len = fvDecode(ctx, &best, 1, 1, out, (int)sizeof out);
     if (len > 0) printf("%s\n", out);
 
-    faReset(ctx);   /* 清空 KV cache，开新会话 */
-    faDestroy(ctx);
+    fvReset(ctx);   /* 清空 KV cache，开新会话 */
+    fvDestroy(ctx);
     return 0;
 }
 ```
 
-链接方式：include `src/frostai.h`，链 `frostai_core.lib`。约定：`faCreate` 失败返回 `NULL` 并写错误串；logits 指针在下一次 `faForward` / `faReset` / `faDestroy` 前有效；线程数、词表大小用 `faThreadCount` / `faVocabSize` 查询，不要写死。
+链接方式：include `src/fimbulvetr.h`，链 `fimbulvetr_core.lib`。约定：`fvCreate` 失败返回 `NULL` 并写错误串；logits 指针在下一次 `fvForward` / `fvReset` / `fvDestroy` 前有效；线程数、词表大小用 `fvThreadCount` / `fvVocabSize` 查询，不要写死。
 
 ## 正确性要点
 
@@ -138,7 +140,7 @@ int main(void) {
 | `src/parallel.h` | 自旋优先的持久线程池：原子任务队列动态分块，主线程参与 |
 | `src/tokenizer.h/.cpp` | 字节级 BPE：GPT-2 字节映射、预分词、merge 查表、特殊 token、chat_template |
 | `src/model.h/.cpp` | 前向：Embedding / RMSNorm / RoPE（预计算 cos/sin 表）/ GQA Attention / KV cache / SwiGLU / lm_head；可选 QK-RMSNorm |
-| `src/frostai.h/.cpp` | 稳定 C ABI：`FaContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
+| `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、前向 logits，不暴露任何 C++ 类型 |
 | `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、内核自检 |
 
 ## 限制
@@ -146,7 +148,7 @@ int main(void) {
 - 架构：稠密 Transformer（GQA + RoPE + SwiGLU），支持可选 per-head Q/K RMSNorm；形状与规模参数全部从 GGUF 元数据读取。
 - 量化：权重格式只支持 F32 / F16 / Q8_0 / Q4_0；不支持 K-quant（Q4_K 等登记了块大小但无点积内核）。
 - 无批量预填充（prompt 逐 token 前向）；无 prefix KV cache；无 GPU 后端。
-- `main.cpp` 暂仍直接调内部模型类，尚未改为经 `frostai.h` 调用（P1 合并处理）。
+- `main.cpp` 暂仍直接调内部模型类，尚未改为经 `fimbulvetr.h` 调用（P1 合并处理）。
 
 ## 里程碑
 

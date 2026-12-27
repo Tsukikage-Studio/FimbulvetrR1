@@ -1,4 +1,4 @@
-#include "frostai.h"
+#include "fimbulvetr.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -10,7 +10,7 @@
 #include "kernels.h"
 #include "model.h"
 
-struct FaContext {
+struct FvContext {
     FrostMolModel model;
 };
 
@@ -29,13 +29,13 @@ void writeError(char* buf, int cap, const char* fmt, ...) {
 
 extern "C" {
 
-FaContext* faCreate(const char* ggufPath, int threads, int maxCtx, char* errBuf, int errCap) {
+FvContext* fvCreate(const char* ggufPath, int threads, int maxCtx, char* errBuf, int errCap) {
     if (errBuf && errCap > 0) errBuf[0] = '\0';
     if (!ggufPath || !*ggufPath) {
         writeError(errBuf, errCap, "ggufPath 为空");
         return nullptr;
     }
-    FaContext* ctx = new (std::nothrow) FaContext();
+    FvContext* ctx = new (std::nothrow) FvContext();
     if (!ctx) {
         writeError(errBuf, errCap, "内存不足");
         return nullptr;
@@ -54,22 +54,22 @@ FaContext* faCreate(const char* ggufPath, int threads, int maxCtx, char* errBuf,
     return ctx;
 }
 
-void faDestroy(FaContext* ctx) { delete ctx; }
+void fvDestroy(FvContext* ctx) { delete ctx; }
 
-void faReset(FaContext* ctx) {
+void fvReset(FvContext* ctx) {
     if (ctx) ctx->model.reset();
 }
 
-int faVocabSize(const FaContext* ctx) { return ctx ? ctx->model.vocabSize() : 0; }
+int fvVocabSize(const FvContext* ctx) { return ctx ? ctx->model.vocabSize() : 0; }
 
-int faThreadCount(const FaContext* ctx) { return ctx ? ctx->model.threadCount() : 0; }
+int fvThreadCount(const FvContext* ctx) { return ctx ? ctx->model.threadCount() : 0; }
 
-int faSimdAvx2(const FaContext* ctx) {
+int fvSimdAvx2(const FvContext* ctx) {
     (void)ctx;
     return kernels::avx2Enabled() ? 1 : 0;
 }
 
-int faEncode(const FaContext* ctx, const char* text, int parseSpecial, int* outIds, int maxIds) {
+int fvEncode(const FvContext* ctx, const char* text, int parseSpecial, int* outIds, int maxIds) {
     if (!ctx || !text) return -1;
     try {
         std::vector<int> ids = ctx->model.tok().encode(std::string(text), parseSpecial != 0);
@@ -83,7 +83,7 @@ int faEncode(const FaContext* ctx, const char* text, int parseSpecial, int* outI
     }
 }
 
-int faDecode(const FaContext* ctx, const int* ids, int nIds, int skipSpecial, char* outBuf, int outCap) {
+int fvDecode(const FvContext* ctx, const int* ids, int nIds, int skipSpecial, char* outBuf, int outCap) {
     if (!ctx || !ids || nIds < 0) return -1;
     try {
         std::vector<int> v(ids, ids + nIds);
@@ -97,7 +97,7 @@ int faDecode(const FaContext* ctx, const int* ids, int nIds, int skipSpecial, ch
     }
 }
 
-const float* faForward(FaContext* ctx, int tokenId, int pos) {
+const float* fvForward(FvContext* ctx, int tokenId, int pos) {
     if (!ctx) return nullptr;
     try {
         return ctx->model.forward(tokenId, pos).data();

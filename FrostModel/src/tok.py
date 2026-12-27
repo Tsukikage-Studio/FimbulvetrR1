@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""FrostMol 分词器工具：与 FrostAI C++ Tokenizer 对齐的预分词正则 + BPE 训练/导出。"""
+"""FrostMol 分词器工具：与 Fimbulvetr C++ Tokenizer 对齐的预分词正则 + BPE 训练/导出。"""
 import json
 from pathlib import Path
 
@@ -7,7 +7,7 @@ SPECIAL_TOKENS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
 
 def buildByteMap():
-    """GPT-2 字节映射，与 FrostAI tokenizer.cpp buildByteMap 完全一致。"""
+    """GPT-2 字节映射，与 Fimbulvetr tokenizer.cpp buildByteMap 完全一致。"""
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     cs = bs[:]
     n = 0
@@ -27,7 +27,7 @@ def tokenStrToUtf8(t: str) -> str:
     return bytes(U2B[ch] for ch in t).decode("utf-8", "replace")
 
 
-# 预分词正则（与 FrostAI C++ encodeSegment 逐分支对齐）。
+# 预分词正则（与 Fimbulvetr C++ encodeSegment 逐分支对齐）。
 # C++ 侧无法用 Unicode 正则，按常用区块近似 \p{L}/\p{N}/\s；两侧在常见中英文与代码字符上一致。
 PRETOK_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
@@ -82,7 +82,7 @@ def _isSpaceApprox(c: int) -> bool:
 
 
 def mirrorPieces(text: str):
-    """逐行移植 FrostAI encodeSegment（同一套预分词正则的等价分支）的分段逻辑。"""
+    """逐行移植 Fimbulvetr encodeSegment（同一套预分词正则的等价分支）的分段逻辑。"""
     isLetter = _isLetterApprox
     isDigit = _isDigitApprox
     isNl = _isNlApprox
