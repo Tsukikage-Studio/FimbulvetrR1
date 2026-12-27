@@ -106,7 +106,7 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - A/B 开关：`--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`；`--maxDocs N` 只扫描前 N 篇通用文档做快速试跑
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --resume checkpoints/latest.pt` 断点续训
-- `exportGguf.py --quant f32|f16|q4_0|q8_0`（Q8_0 权重约 115MB，Q4_0 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍）
+- `exportGguf.py --quant f32|f16|q4_0|q4_k|q8_0`（Q8_0 权重约 115MB，Q4_0 / Q4_K 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍，Q4_K 为 ggml 超块 256 值/144 字节、file_type 14 = Q4_K_S）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
 - `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
 

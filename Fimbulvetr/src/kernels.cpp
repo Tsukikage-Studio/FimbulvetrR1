@@ -76,6 +76,11 @@ float dotQ4_0(const uint8_t* row, const float* x, int n) {
     return ggmlDotRowScalar(2, row, x, n);
 }
 
+float dotQ4_K(const uint8_t* row, const float* x, int n) {
+    if (avx2Enabled()) return dotQ4_KAvx2(row, x, n);
+    return ggmlDotRowScalar(12, row, x, n);
+}
+
 float vecDotF32(const float* a, const float* b, int n) {
     if (avx2Enabled()) return vecDotF32Avx2(a, b, n);
     float s = 0.f;
@@ -100,6 +105,7 @@ float ggmlDotRow(uint32_t type, const uint8_t* row, const float* x, int n) {
         case 1: return kernels::dotF16(row, x, n);
         case 2: return kernels::dotQ4_0(row, x, n);
         case 8: return kernels::dotQ8_0(row, x, n);
+        case 12: return kernels::dotQ4_K(row, x, n);
         default:
             throw std::runtime_error("ggmlDotRow 不支持的类型: " + std::to_string(type));
     }

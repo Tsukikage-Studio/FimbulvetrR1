@@ -14,11 +14,12 @@ An in-house local CPU inference engine for the FrostMol LLM (pure C++20, zero th
 | Item | Status |
 |---|---|
 | GGUF v3 parsing, dense Transformer forward (GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm) | 🟢 Working |
-| Q8_0 / Q4_0 / F16 / F32 scalar + AVX2 kernels, runtime CPUID dispatch | 🟢 Working (`--selftest`: max AVX2 vs scalar diff 4.3e-6) |
+| Q8_0 / Q4_0 / Q4_K / F16 / F32 scalar + AVX2 kernels, runtime CPUID dispatch | 🟢 Working (`--selftest`: max AVX2 vs scalar diff 4.3e-6, Q4_K super-block 256 values / 144 bytes included) |
 | `fimbulvetr_core` static library split + pure C ABI `fimbulvetr.h` | 🟢 Library built with Release; `examples/hostSelftest.c` pure-C host self-test PASS (full ABI + deterministic replay, Q8_0/Q4_0) |
 | In-house 114M end-to-end (train → export → inference) | 🟡 Training side ready: 32k BPE tokenizer trained, 0.96B tokens (3 shards, expandable to 8 ≈ 2.2B); pretraining pending. Export writes `frostmol.version=FrostModel-F0.1-114M` |
 | Batched prefill (lm_head once per prompt) + prefix KV cache (`--chat` incremental turns) | 🟢 Working (A/B output byte-identical) |
 | Q4_0 exporter (`exportGguf.py --quant q4_0`, bit-exact match against `quant.h`) | 🟢 Working |
+| Q4_K exporter (`exportGguf.py --quant q4_k`, ggml Q4_K_S, file_type 14) | 🟢 Working (~63MB; scalar/AVX2 self-test passes, exported model loads and generates) |
 | mmap read-only weight loading (no whole-file copy, demand paging, shared page cache) | 🟢 Working (`FIMBULVETR_NO_MMAP=1` falls back to whole-file read; A/B output identical) |
 
 ## Build
@@ -112,6 +113,7 @@ Linking: include `src/fimbulvetr.h`, link `fimbulvetr_core.lib`. Contract: `fvCr
 - Per-head Q/K RMSNorm (`attn_q_norm` / `attn_k_norm`): loaded when the tensors are detected; if the configuration declares a need but the weights are missing, the engine errors out instead of silently computing wrong results.
 - Validates `token_embd` / `output.weight` dimensions; removes redundant per-step logits zeroing.
 - Q4_0: kernels (`quant.h` / `kernelsAvx2.cpp`) and export (`exportGguf.py --quant q4_0`) are both in place; exporter and `quant.h` dequant formula are bit-exact (positive `d = amax/7` convention, range [-8,7]).
+- Q4_K: ggml super-block layout (256 values / 144 bytes = fp16 `d` + fp16 `dmin` + 12 bytes of 6-bit scale/min + 128 bytes of 4-bit q; one sub-block per 32 values), dequant `value = d·sc·q − dmin·m`; 6-bit packing follows ggml's `getScaleMinK4` (j<4 takes the low 6 bits, j≥4 combines with the high 2 bits). Exporter `q4_kBytes` (file_type 14 = Q4_K_S) matches the engine scalar/AVX2 kernels; exporter self-consistent dequant RMSE 0.0899 (Q4_0 on the same data ≈ 0.1312).
 
 ## Performance
 
@@ -138,28 +140,29 @@ Each token reads about 525 MB of weights (24 layers + 151,936×896 lm_head, Q8_0
 - Decode ≈ 130-145 tok/s; 14-token cold-start prompt prefill ≈ 0.13 s
 - `--chat` prefix KV increment: turn 3 prefill 113 tok full 0.63 s → incremental 18 tok 0.11 s (≈ 5.7×, grows with history); `FIMBULVETR_NO_PREFIX_KV=1` disables reuse for A/B, output byte-identical
 - Q4_0 (62.9MB vs Q8_0 117MB): decode ≈ 151 tok/s (vs 137 tok/s Q8_0, from halved bandwidth)
+- Q4_K (62.9MB, same size as Q4_0, extra 6-bit scale/min precision): same-session 64-token decode ≈ 140–175 tok/s (Q4_0 ≈ 185–200, Q8_0 ≈ 82–93; short runs fluctuate); one extra `d·sc·q − dmin·m` FMA per block makes it slightly slower than Q4_0
 - mmap loading: 117MB Q8_0 load 0.12–0.14s → 0.02–0.03s (no whole-file heap copy; pages faulted in on demand and shared through the OS page cache, benefit grows with weight size); `FIMBULVETR_NO_MMAP=1` forces whole-file read for A/B, `[load]` log `via=mmap|read` shows the path taken
 - Engineering: `/W4` zero warnings; ASan (Debug) all green for host self-test + kernel self-test + multi-turn chat; `host_selftest` pure-C host covers the full ABI (fvCreate / two-pass Encode / Forward generation loop / two-pass Decode / Reset deterministic replay / error path / Destroy)
 
 ## Limitations
 
 - Architecture: dense Transformer (GQA + RoPE + SwiGLU), optional per-head Q/K RMSNorm; shapes and scale parameters are all read from GGUF metadata.
-- Quantization: weight formats supported are F32 / F16 / Q8_0 / Q4_0 only; no K-quant (block sizes for Q4_K etc. are registered but have no dot-product kernels).
+- Quantization: weight formats supported are F32 / F16 / Q8_0 / Q4_0 / Q4_K; other K-quant variants (Q5_K / Q6_K etc.) are not implemented.
 - Prefill runs the transformer body token by token (no batched GEMM); `--chat` does incremental prefix KV per turn, single-shot `-p` always cold-starts; no GPU backend.
 - `main.cpp` still calls the internal model class directly and has not yet been switched to `fimbulvetr.h` (to be handled together in P1).
 
 ## Milestones
 
-P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 export, `/W4` + ASan, C ABI host self-test ✅ all done) → P2 (`deepseek2`/MLA, MoE comparison); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
+P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_K export, `/W4` + ASan, C ABI host self-test ✅ all done) → P2 (`deepseek2`/MLA, MoE comparison); see [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) for details.
 
 ## Code Structure
 
 | File | Responsibility |
 |---|---|
 | `src/gguf.h/.cpp` | GGUF v3 parsing: metadata KV, tensor info table, data section location; mmap read-only mapping of the weight area (falls back to whole-file read on failure or `FIMBULVETR_NO_MMAP=1`) |
-| `src/quant.h` | Q8_0 / Q4_0 / F16 / F32 scalar dot products and dequantization (fp16→fp32 bit ops); `ggmlDotRow` dispatch |
+| `src/quant.h` | Q8_0 / Q4_0 / Q4_K / F16 / F32 scalar dot products and dequantization (fp16→fp32 bit ops); `ggmlDotRow` dispatch |
 | `src/kernels.h/.cpp` | Runtime AVX2+FMA+F16C detection and dispatch, vector dot products / weighted accumulation |
-| `src/kernelsAvx2.cpp` | AVX2 kernels: Q8_0 / Q4_0 / F16 / F32 row dot products and attention vector ops (compiled separately with `/arch:AVX2`) |
+| `src/kernelsAvx2.cpp` | AVX2 kernels: Q8_0 / Q4_0 / Q4_K / F16 / F32 row dot products and attention vector ops (compiled separately with `/arch:AVX2`) |
 | `src/parallel.h` | Spin-first persistent thread pool: atomic task queue with dynamic chunking; main thread participates |
 | `src/tokenizer.h/.cpp` | Byte-level BPE: GPT-2 byte mapping, pre-tokenization, merge lookup, special tokens, chat_template |
 | `src/model.h/.cpp` | Forward pass: Embedding / RMSNorm / RoPE (precomputed cos/sin table) / GQA Attention / KV cache / SwiGLU / lm_head; optional QK-RMSNorm |

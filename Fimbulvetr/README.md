@@ -14,11 +14,12 @@
 | 项 | 状态 |
 |---|---|
 | GGUF v3 解析、稠密 Transformer 前向（GQA + RoPE + KV cache + SwiGLU + QK-RMSNorm） | 🟢 已跑通 |
-| Q8_0 / Q4_0 / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6） |
+| Q8_0 / Q4_0 / Q4_K / F16 / F32 标量 + AVX2 内核，运行期 CPUID 分派 | 🟢 已跑通（`--selftest` AVX2 vs 标量最大差 4.3e-6，含 Q4_K 超块 256 值/144 字节） |
 | `fimbulvetr_core` 静态库拆分 + `fimbulvetr.h` 纯 C ABI | 🟢 库随 Release 构建产出；`examples/hostSelftest.c` 纯 C 宿主自验 PASS（全 ABI 函数 + 确定性重放，Q8_0/Q4_0 双量化） |
 | 自研 114M 模型端到端（训练 → 导出 → 推理） | 🟡 训练侧就绪：BPE 32k 分词器已训成、token 数据 0.96B（3 分片，可补到 8 分片 ≈2.2B），预训练待跑；导出含 `frostmol.version=FrostModel-F0.1-114M` |
 | 批量 prefill（prompt 只算一次 lm_head）+ prefix KV cache（--chat 逐轮增量） | 🟢 已跑通（A/B 输出逐字一致） |
 | Q4_0 导出器（`exportGguf.py --quant q4_0`，与 quant.h 逐位对拍） | 🟢 已跑通 |
+| Q4_K 导出器（`exportGguf.py --quant q4_k`，ggml Q4_K_S，file_type 14） | 🟢 已跑通（约 63MB；标量/AVX2 自检通过，导出模型加载生成正常） |
 | mmap 只读映射权重加载（不拷贝整文件、按需分页、多进程共享页缓存） | 🟢 已跑通（`FIMBULVETR_NO_MMAP=1` 回退整文件读入，A/B 输出逐字一致） |
 
 ## 构建
@@ -112,6 +113,7 @@ int main(void) {
 - 每头 Q/K RMSNorm（`attn_q_norm` / `attn_k_norm`）：检测到张量即加载；配置声明需要而权重缺失时直接报错，不静默算错。
 - 校验 `token_embd` / `output.weight` 维度；去掉每步多余的 logits 清零。
 - Q4_0：`quant.h` / `kernelsAvx2.cpp` 内核 + `exportGguf.py --quant q4_0` 导出均已落地；导出端与 `quant.h` 反量化公式逐位对拍通过（d 取 amax/7 正值约定，值域 [-8,7]）。
+- Q4_K：ggml 超块格式（256 值 / 144 字节 = fp16 `d` + fp16 `dmin` + 12 字节 6-bit scale/min + 128 字节 4-bit q；每 32 值一个子块），反量化 `value = d·sc·q − dmin·m`；6-bit 打包与 `ggml` 的 `getScaleMinK4` 一致（j<4 取低 6 位，j≥4 与高 2 位拼合）。导出端 `q4_kBytes`（file_type 14 = Q4_K_S）与引擎标量/AVX2 内核对应；导出器自洽反量化 RMSE 0.0899（同数据 Q4_0 约 0.1312）。
 
 ## 性能
 
@@ -138,9 +140,9 @@ int main(void) {
 | 文件 | 职责 |
 |---|---|
 | `src/gguf.h/.cpp` | GGUF v3 解析：元数据 KV、张量信息表、数据区定位；权重区优先 mmap 只读映射（失败或 `FIMBULVETR_NO_MMAP=1` 回退整文件读入） |
-| `src/quant.h` | Q8_0 / Q4_0 / F16 / F32 标量点积与反量化（fp16→fp32 位运算），`ggmlDotRow` 分派 |
+| `src/quant.h` | Q8_0 / Q4_0 / Q4_K / F16 / F32 标量点积与反量化（fp16→fp32 位运算），`ggmlDotRow` 分派 |
 | `src/kernels.h/.cpp` | 运行期 AVX2+FMA+F16C 检测与分派、向量点积/加权累加 |
-| `src/kernelsAvx2.cpp` | AVX2 内核：Q8_0 / Q4_0 / F16 / F32 行点积与注意力向量运算（`/arch:AVX2` 单独编译） |
+| `src/kernelsAvx2.cpp` | AVX2 内核：Q8_0 / Q4_0 / Q4_K / F16 / F32 行点积与注意力向量运算（`/arch:AVX2` 单独编译） |
 | `src/parallel.h` | 自旋优先的持久线程池：原子任务队列动态分块，主线程参与 |
 | `src/tokenizer.h/.cpp` | 字节级 BPE：GPT-2 字节映射、预分词、merge 查表、特殊 token、chat_template |
 | `src/model.h/.cpp` | 前向：Embedding / RMSNorm / RoPE（预计算 cos/sin 表）/ GQA Attention / KV cache / SwiGLU / lm_head；可选 QK-RMSNorm |
@@ -152,19 +154,20 @@ int main(void) {
 - 解码 ≈ 130-145 tok/s；14 token prompt 冷启动 prefill ≈ 0.13 s
 - `--chat` prefix KV 增量：第 3 轮 prefill 113 tok 全量 0.63 s → 增量 18 tok 0.11 s（约 5.7x，随历史变长继续拉大）；`FIMBULVETR_NO_PREFIX_KV=1` 可关掉复用做 A/B，输出逐字一致
 - Q4_0（62.9MB vs Q8_0 117MB）：解码约 151 tok/s（较 Q8_0 的 137 tok/s 提升，带宽减半所致）
+- Q4_K（62.9MB，与 Q4_0 同尺寸，额外 6-bit scale/min 精度）：同轮 64 token 实测解码约 140–175 tok/s（Q4_0 约 185–200、Q8_0 约 82–93，短序列测量有波动）；每块多一轮 `d·sc·q − dmin·m` FMA，略慢于 Q4_0
 - mmap 加载：117MB Q8_0 加载 0.12–0.14s → 0.02–0.03s（不再整文件拷进堆，页按需缺页带入并由 OS 页缓存共享，收益随权重规模放大）；`FIMBULVETR_NO_MMAP=1` 回退整文件读入做 A/B，`[load]` 日志 `via=mmap|read` 可确认实际路径
 - 工程化：`/W4` 零警告；ASan（Debug）下宿主自验 + 内核自检 + 多轮对话全绿；`host_selftest` 纯 C 宿主覆盖全 ABI（fvCreate/Encode 两段式/Forward 生成环/Decode 两段式/Reset 确定性重放/错误路径/Destroy）
 
 ## 限制
 
 - 架构：稠密 Transformer（GQA + RoPE + SwiGLU），支持可选 per-head Q/K RMSNorm；形状与规模参数全部从 GGUF 元数据读取。
-- 量化：权重格式只支持 F32 / F16 / Q8_0 / Q4_0；不支持 K-quant（Q4_K 等登记了块大小但无点积内核）。
+- 量化：权重格式支持 F32 / F16 / Q8_0 / Q4_0 / Q4_K；其余 K-quant（Q5_K / Q6_K 等）未实现。
 - prefill 为逐 token body 前向（不做批量 GEMM）；`--chat` 已支持 prefix KV 逐轮增量，`-p` 单轮每次冷启动；无 GPU 后端。
 - `main.cpp` 暂仍直接调内部模型类，尚未改为经 `fimbulvetr.h` 调用（P1 合并处理）。
 
 ## 里程碑
 
-P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 导出、`/W4` + ASan、C ABI 宿主自验 ✅全部落地）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
+P0（边界拆分 + C ABI）→ P1（prefix KV cache、批量 prefill、Q4_0 / Q4_K 导出、`/W4` + ASan、C ABI 宿主自验 ✅全部落地）→ P2（`deepseek2`/MLA、MoE 对照），详见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md)。
 
 ## 许可证
 
