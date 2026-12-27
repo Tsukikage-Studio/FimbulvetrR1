@@ -16,7 +16,7 @@ the output feeds directly into the in-house C++ inference engine **Fimbulvetr** 
 | Parameters | ~114M (tied embed) | 12 layers · d=768 · 12 heads · KV 4 heads · FFN 2560 · vocab 32000 |
 | Context | 2048 | ropeTheta = 10000 |
 | Tokenizer | In-house BPE 32k (Chinese + code + game corpus) | Pre-tokenization regex aligned branch-by-branch with Fimbulvetr C++ |
-| Corpus | chinese-fineweb-edu(cci2) + game guide QA | ~88% general / 12% game domain (QA repeated 3 rounds) |
+| Corpus | chinese-fineweb-edu(cci2) + game guide QA | ~88% general / 12% game domain (QA repeated 3 rounds); cleaned / quality-filtered / exact + MinHash near-deduped before encoding |
 | Training budget | 2.2B tokens (Chinchilla 20×) | Single 16 GB card (RTX 5060 Ti) bf16 |
 | Inference integration | Export GGUF (F16 / Q8_0) + frostmol architecture metadata | Loaded by Fimbulvetr with zero changes |
 
@@ -35,10 +35,12 @@ Tools/FrostModel/
     model.py        model definition + ModelConfig (forward-aligned with Fimbulvetr)
     data.py         uint16 memmap dataset
     corpus.py       game CSV / parquet corpus loading
+    quality.py      document cleaning + rule-based quality gate + document digest (dedup / val split hash)
+    dedup.py        exact dedup (blake2b-128) + MinHash-LSH near dedup
     ggufWriter.py   GGUF v3 writer (F32 / F16 / Q8_0)
   downloadData.py   download corpus -> data/raw/
   trainTokenizer.py train BPE 32k in-house -> data/tokenizer/tokenizer.json
-  prepareData.py    encode corpus -> data/tokens/train.bin + val.bin + meta.json
+  prepareData.py    data pipeline (clean / quality filter / dedup / doc boundaries) + encoding -> data/tokens/train.bin + val.bin + meta.json
   train.py          pretraining loop (resume / validation / best)
   sft.py            ChatML SFT (alpaca Chinese + game QA)
   exportGguf.py     export GGUF loadable by Fimbulvetr
@@ -70,7 +72,7 @@ $py = ".venv\Scripts\python.exe"
 # 3) Self-test (optional; confirm regex/model are fine)
 & $py selfTest.py
 
-# 4) Encode corpus into token bins (2.2B train + 2M val, ~10-30 min)
+# 4) Data pipeline (clean / quality filter / exact + MinHash near dedup / doc boundaries) + encode into token bins (~10-30 min)
 & $py prepareData.py
 
 # 5) Pretraining (10-24 hours expected, depending on real GPU throughput; Ctrl+C to stop and resume)
@@ -95,12 +97,27 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 
 ## Key Parameters Cheat Sheet
 
-- `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --gameRepeat 3`
+- `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --valPermille 2 --gameRepeat 3`
+- Data pipeline (all ON by default; `meta.json` `pipeline` section records per-document filter/dedup/truncation stats):
+  - Cleaning: normalize newlines, strip control / zero-width / `\ufffd` chars; quality rules: `--minChars 50` (too short), `--maxBadRatio 0.02` (bad chars), `--minCjkRatio 0.02` (non-Chinese), `--maxJunkRatio 0.4` (invalid chars), `--minUniqueLineRatio 0.5` (repeated lines), `--minUniqueNgramRatio 0.3` (repetitive n-grams)
+  - Dedup: exact (blake2b-128 digest set) + MinHash-LSH (5-byte shingles, 32-dim signatures, 8 bands × 4 rows, `--nearThreshold 0.8`)
+  - Document boundaries: each document is encoded independently (no cross-document BPE merges), truncated at `--maxDocTokens 4096`, with `<|endoftext|>` appended
+  - Val split: deterministic by document-digest hash (`--valPermille` per-mille), disjoint from train at the document level (fixes the old leakage where val docs also appeared in train)
+  - A/B switches: `--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`; `--maxDocs N` scans only the first N general documents for quick smoke runs
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
 - `train.py --resume checkpoints/latest.pt` resume training
 - `exportGguf.py --quant f16|q8_0|f32` (Q8_0 weights ~115MB, F16 ~220MB)
 - `exportHf.py --dtype float32|bfloat16` (default f32 preserves evaluation bit precision; cross-check threshold 1e-3, non-zero exit code if exceeded)
 - `evalModel.py --mode ppl` (canonical) vs `--maxWindows N` (sampled, log marks SAMPLED); `--mode lmeval` uses the HF directory
+
+## Data Pipeline Measurements
+
+Full F0.1 corpus (3 × cci2 shards = 900k docs + 49,428 game QA rows); `prepareData.py` took 474.8 s:
+
+- General corpus 900,000 docs: quality gate rejected 262 (`repeated_lines` 189 / `bad_chars` 48 / `junk_heavy` 12 / `low_cjk` 12 / `too_short` 1), MinHash near-duplicates 226 (0 exact duplicates — cci2 is already deduplicated), truncated at 4096 tokens 12,021 (1.3%), accepted 899,512
+- Game QA 49,428 rows: 10,103 exact duplicates (20.4%) + 429 near-duplicates + 96 filtered (`too_short` 85 / `junk_heavy` 11) → 38,800 accepted and replayed 3 rounds (48.9M tokens vs 68.4M under the old no-dedup pipeline)
+- Output: train **912.0M** tokens (general 863.1M + game 48.9M) + val **1.63M** tokens (1,796 docs, 0.2% digest-hash sample, disjoint from train at document level — fixes the old val/train leakage)
+- All thresholds and switches are recorded in `meta.json` `pipeline`; `--noClean/--noQuality/--noDedup/--noNearDedup` allow A/B (20k-doc smoke: pipeline ON 67.9M tokens / 31.3 s vs OFF 87.0M tokens / 17.7 s; the gap is mostly game duplicate removal)
 
 ## Notes
 

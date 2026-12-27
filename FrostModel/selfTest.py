@@ -62,8 +62,45 @@ def testModel():
     return ok and l1 < l0
 
 
+def testDataPipeline():
+    """Data pipeline unit check: clean / quality gate / exact + MinHash dedup."""
+    from src.quality import QualityConfig, cleanText, checkQuality, docDigest, valBucket
+    from src.dedup import ExactDedup, MinHashDeduper
+
+    cfg = QualityConfig()
+    ok = True
+    cleaned, bad = cleanText("第一段\r\n第二段\x07\u200b  结尾  ")
+    ok &= "第" in cleaned and "\x07" not in cleaned and "\u200b" not in cleaned and "\r" not in cleaned
+    ok &= bad > 0 and checkQuality("太短", 0.0, cfg) == "too_short"
+    ok &= checkQuality("This is an English document with enough length to pass the size gate.", 0.0, cfg) == "low_cjk"
+    ok &= checkQuality("这是一行重复的内容。\n" * 10 + "结束行。", 0.0, cfg) == "repeated_lines"
+    ok &= checkQuality("这是一段完全重复的文字内容" * 30, 0.0, cfg) == "repetitive"
+    ok &= checkQuality("😀" * 120 + "正常中文内容" * 10, 0.0, cfg) == "junk_heavy"
+
+    zh = "这是一段正常的中文新闻内容，用来测试去重逻辑是否生效。" * 3
+    d = docDigest(zh)
+    ok &= len(d) == 16 and d == docDigest(zh) and 0 <= valBucket(d) <= 65535
+    ex = ExactDedup()
+    ok &= not ex.contains(d) and not ex.contains(d)
+    ex.add(d)
+    ok &= ex.contains(d)
+
+    mh = MinHashDeduper(k=32, bands=8, threshold=0.8)
+    sigA = mh.signature(zh)
+    ok &= not mh.isDuplicate(sigA)
+    mh.add(sigA)
+    ok &= mh.isDuplicate(mh.signature(zh))
+    near = zh[:50] + "改" + zh[51:120] + "变" + zh[121:]
+    ok &= mh.isDuplicate(mh.signature(near))
+    other = "完全不同主题的文本，讲述天文观测与望远镜历史及光学原理，以及反射折射结构的差异。" * 4
+    ok &= not mh.isDuplicate(mh.signature(other))
+    print("[selfTest] data pipeline (clean/quality/dedup/minhash): %s" % ("PASS" if ok else "FAIL"))
+    return ok
+
+
 if __name__ == "__main__":
     ok1 = testPretok()
-    ok2 = testModel()
-    print("[selfTest] RESULT:", "PASS" if (ok1 and ok2) else "FAIL")
-    sys.exit(0 if (ok1 and ok2) else 1)
+    ok2 = testDataPipeline()
+    ok3 = testModel()
+    print("[selfTest] RESULT:", "PASS" if (ok1 and ok2 and ok3) else "FAIL")
+    sys.exit(0 if (ok1 and ok2 and ok3) else 1)

@@ -16,7 +16,7 @@
 | 参数 | ~114M（tied embed） | 12 层 · d=768 · 12 头 · KV 4 头 · FFN 2560 · vocab 32000 |
 | 上下文 | 2048 | ropeTheta = 10000 |
 | 分词器 | 自训 BPE 32k（中文 + 代码 + 游戏语料） | 预分词正则与 Fimbulvetr C++ 逐条对齐 |
-| 语料 | chinese-fineweb-edu(cci2) + 游戏攻略 QA | 约 88% 通用 / 12% 游戏领域（QA 重复 3 轮） |
+| 语料 | chinese-fineweb-edu(cci2) + 游戏攻略 QA | ~88% 通用 / 12% 游戏领域（QA 重复 3 轮）；编码前经清洗 / 质量过滤 / 精确 + MinHash 近似去重 |
 | 训练量 | 2.2B tokens（Chinchilla 20×） | 单卡 16G（RTX 5060 Ti）bf16 |
 | 推理对接 | 导出 GGUF（F16 / Q8_0）+ frostmol 架构元数据 | Fimbulvetr 零改动直接加载 |
 
@@ -35,10 +35,12 @@ Tools/FrostModel/
     model.py        模型定义 + ModelConfig（与 Fimbulvetr 前向对齐）
     data.py         uint16 memmap 数据集
     corpus.py       游戏 CSV / parquet 语料读取
+    quality.py      文档清洗 + 规则质量过滤 + 文档摘要（去重 / val 分派哈希）
+    dedup.py        精确去重（blake2b-128）+ MinHash-LSH 近似去重
     ggufWriter.py   GGUF v3 写出器（F32 / F16 / Q8_0）
   downloadData.py   下载语料 → data/raw/
   trainTokenizer.py 自训 BPE 32k → data/tokenizer/tokenizer.json
-  prepareData.py    编码语料 → data/tokens/train.bin + val.bin + meta.json
+  prepareData.py    数据管线（清洗/过滤/去重/文档边界）+ 编码 → data/tokens/train.bin + val.bin + meta.json
   train.py          预训练主循环（续训 / 验证 / best）
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
   exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
@@ -70,7 +72,7 @@ $py = ".venv\Scripts\python.exe"
 # 3) 自检（可选，确认正则/模型无误）
 & $py selfTest.py
 
-# 4) 编码语料为 token bin（2.2B train + 2M val，约 10~30 分钟）
+# 4) 数据管线（清洗 / 质量过滤 / 精确 + MinHash 近似去重 / 文档边界）+ 编码为 token bin（约 10~30 分钟）
 & $py prepareData.py
 
 # 5) 预训练（预期 10~24 小时，视显卡实际吞吐；可 Ctrl+C 断点续训）
@@ -95,12 +97,27 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 
 ## 关键参数速查
 
-- `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --gameRepeat 3`
+- `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --valPermille 2 --gameRepeat 3`
+- 数据管线（默认全开，`meta.json` 的 `pipeline` 段记录每篇文档的过滤/去重/截断统计）：
+  - 清洗：统一换行、去控制符/零宽符/`\ufffd`；质量规则：`--minChars 50`（太短）、`--maxBadRatio 0.02`（坏字符比）、`--minCjkRatio 0.02`（非中文）、`--maxJunkRatio 0.4`（无效字符比）、`--minUniqueLineRatio 0.5`（重复行）、`--minUniqueNgramRatio 0.3`（重复 n-gram）
+  - 去重：精确（blake2b-128 摘要集合）+ MinHash-LSH（5-byte shingle、32 维签名、8 bands × 4 rows，`--nearThreshold 0.8`）
+  - 文档边界：每篇独立编码（不跨文档 BPE 合并），超 `--maxDocTokens 4096` 截断，末尾统一追加 `<|endoftext|>`
+  - val 切分：按文档摘要哈希确定性分配（`--valPermille` 千分比），与 train 文档级互斥（旧版 val 文档会同时出现在 train 的泄漏已修掉）
+  - A/B 开关：`--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`；`--maxDocs N` 只扫描前 N 篇通用文档做快速试跑
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --resume checkpoints/latest.pt` 断点续训
 - `exportGguf.py --quant f32|f16|q4_0|q8_0`（Q8_0 权重约 115MB，Q4_0 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
 - `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
+
+## 数据管线实测
+
+F0.1 语料全量（3 × cci2 分片 90 万篇 + 游戏 QA 49,428 条），`prepareData.py` 用时 474.8 s：
+
+- 通用语料 900,000 篇：质量过滤拒绝 262 篇（`repeated_lines` 189 / `bad_chars` 48 / `junk_heavy` 12 / `low_cjk` 12 / `too_short` 1），MinHash 近似重复 226 篇（精确重复 0，cci2 源本身已去重），超 4096 token 截断 12,021 篇（1.3%），接受 899,512 篇
+- 游戏 QA 49,428 条：精确重复 10,103 条（20.4%）+ 近似重复 429 条 + 过滤 96 条（`too_short` 85 / `junk_heavy` 11）→ 38,800 条进入 3 轮重放（48.9M tokens，旧无去重管线 68.4M）
+- 产出：train **912.0M** tokens（通用 863.1M + 游戏 48.9M）+ val **1.63M** tokens（1,796 篇，摘要哈希 0.2% 抽样，文档级与 train 互斥；val 文档同时出现在 train 的旧泄漏已修）
+- 所有阈值与开关写进 `meta.json` 的 `pipeline` 段；`--noClean/--noQuality/--noDedup/--noNearDedup` 可做 A/B（20000 篇冒烟：开管线 67.9M tokens / 31.3 s，关管线 87.0M tokens / 17.7 s，差额主要来自游戏重复剔除）
 
 ## 注意
 
