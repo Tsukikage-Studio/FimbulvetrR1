@@ -83,6 +83,13 @@ int main(int argc, char** argv) {
     failures += check(bad == NULL, "fvCreate(bad path) returns NULL");
     failures += check(err[0] != '\0', "error buffer filled");
 
+    /* --- kernel self-test through the ABI (no model needed) --- */
+    int ksimd = -1;
+    double kerr = -1.0;
+    int krc = fvKernelSelfTest(&ksimd, &kerr);
+    failures += check(krc == 0 && kerr >= 0.0 && (ksimd == 0 || ksimd == 1), "fvKernelSelfTest");
+    printf("[host] selftest simd=%d maxAbsDiff=%.3e\n", ksimd, kerr);
+
     /* --- create the real context --- */
     FvContext* ctx = fvCreate(modelPath, 4, 0, err, (int)sizeof err);
     failures += check(ctx != NULL, "fvCreate");
@@ -93,6 +100,18 @@ int main(int argc, char** argv) {
     printf("[host] arch=%d vocab=%d threads=%d avx2=%d kvFp16=%d kvWindow=%d experts=%d\n",
            fvArchitecture(ctx), vocab, fvThreadCount(ctx), fvSimdAvx2(ctx),
            fvKvFp16(ctx), fvKvWindow(ctx), fvExpertCount(ctx));
+
+    /* --- metadata snapshot agrees with the scalar getters --- */
+    FvModelInfo info;
+    int infoRc = fvModelInfo(ctx, &info);
+    failures += check(infoRc == 0, "fvModelInfo");
+    failures += check(info.arch == fvArchitecture(ctx) && info.vocabSize == vocab &&
+                      info.kvFp16 == fvKvFp16(ctx) && info.kvWindow == fvKvWindow(ctx) &&
+                      info.expertCount == fvExpertCount(ctx) && info.contextLength > 0 &&
+                      info.layerCount > 0 && info.embeddingLength > 0 &&
+                      (info.weightsMapped == 0 || info.weightsMapped == 1),
+                      "fvModelInfo matches scalar getters");
+    failures += check(fvModelInfo(ctx, NULL) != 0, "fvModelInfo rejects NULL out");
 
     /* --- two-pass encode: size query then fill --- */
     const char* prompt =
@@ -106,6 +125,20 @@ int main(int argc, char** argv) {
     int* idsSmall = (int*)malloc((size_t)need * sizeof(int));
     int gotSmall = fvEncode(ctx, prompt, 1, idsSmall, need - 1);
     failures += check(gotSmall == need, "fvEncode reports full size on short buffer");
+
+    /* --- tokenizer metadata queries --- */
+    int imEnd = fvTokenId(ctx, "<|im_end|>");
+    failures += check(imEnd >= 0 && fvIsSpecialId(ctx, imEnd) == 1, "fvTokenId / fvIsSpecialId special");
+    failures += check(fvTokenId(ctx, "no_such_token_xyz") < 0, "fvTokenId missing returns -1");
+    int rawNeed = fvRawToken(ctx, ids[0], NULL, 0);
+    int rawOk = 0;
+    if (rawNeed < 0) {
+        char* raw = (char*)malloc((size_t)(-rawNeed));
+        int rawGot = fvRawToken(ctx, ids[0], raw, -rawNeed);
+        rawOk = (rawGot == -rawNeed - 1);
+        free(raw);
+    }
+    failures += check(rawOk, "fvRawToken two-pass size");
 
     /* --- fvForward loop vs fvPrefill produce the same final logits --- */
     float* logitsFwd = (float*)malloc((size_t)vocab * sizeof(float));

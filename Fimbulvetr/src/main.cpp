@@ -3,22 +3,25 @@
 // Created: 2026-12-27
 //
 // Fimbulvetr CLI: local GGUF inference (frostmol / fimbulvetr architectures).
+// The CLI is just a host of the stable C ABI: it only includes fimbulvetr.h
+// and never touches the internal C++ model/tokenizer/kernel classes.
 // Usage text lives in usage().
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "kernels.h"
-#include "model.h"
-#include "quant.h"
+#include "fimbulvetr.h"
 
 #ifdef max
 #undef max
@@ -59,6 +62,41 @@ void initUtf8Args() {
 }
 #endif
 
+struct FvContextDeleter {
+    void operator()(FvContext* ctx) const { fvDestroy(ctx); }
+};
+
+// ABI wrappers: two-pass buffer sizing for encode/decode/raw token.
+std::vector<int> encodeText(const FvContext* ctx, const std::string& text, int parseSpecial = 1) {
+    std::vector<int> ids;
+    const int n = fvEncode(ctx, text.c_str(), parseSpecial, nullptr, 0);
+    if (n <= 0) return ids;
+    ids.resize((size_t)n);
+    if (fvEncode(ctx, text.c_str(), parseSpecial, ids.data(), n) != n) ids.clear();
+    return ids;
+}
+
+std::string decodeIds(const FvContext* ctx, const std::vector<int>& ids, int skipSpecial = 1) {
+    if (ids.empty()) return std::string();
+    const int r = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, nullptr, 0);
+    if (r >= 0) return std::string();
+    std::string out((size_t)(-r), '\0');
+    const int w = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, out.data(), -r);
+    if (w < 0) return std::string();
+    out.resize((size_t)w);
+    return out;
+}
+
+std::string rawTokenText(const FvContext* ctx, int id) {
+    const int r = fvRawToken(ctx, id, nullptr, 0);
+    if (r >= 0) return std::string();
+    std::string out((size_t)(-r), '\0');
+    const int w = fvRawToken(ctx, id, out.data(), -r);
+    if (w < 0) return std::string();
+    out.resize((size_t)w);
+    return out;
+}
+
 void usage() {
     printf(
         "Fimbulvetr（芬布尔之冬）—— 自研大模型本地推理引擎（GGUF / FrostMol）\n"
@@ -89,22 +127,21 @@ void usage() {
 }
 
 // 采样：temp<=0 为贪心；否则温度 + top-k + top-p + 轮盘赌
-int sampleToken(const std::vector<float>& logits, float temp, int topK, float topP, std::mt19937_64& rng) {
-    const int n = (int)logits.size();
-    if (n == 0) return 0;
+int sampleToken(const float* logits, int n, float temp, int topK, float topP, std::mt19937_64& rng) {
+    if (n <= 0 || !logits) return 0;
     if (temp <= 0.f) {
         int best = 0;
         float bv = logits[0];
         for (int i = 1; i < n; i++) {
-            if (logits[(size_t)i] > bv) {
-                bv = logits[(size_t)i];
+            if (logits[i] > bv) {
+                bv = logits[i];
                 best = i;
             }
         }
         return best;
     }
     std::vector<std::pair<float, int>> v((size_t)n);
-    for (int i = 0; i < n; i++) v[(size_t)i] = {logits[(size_t)i] / temp, i};
+    for (int i = 0; i < n; i++) v[(size_t)i] = {logits[i] / temp, i};
     int k = (topK > 0 && topK < n) ? topK : n;
     if (k < n) {
         std::nth_element(v.begin(), v.begin() + k, v.end(),
@@ -159,86 +196,6 @@ std::string escapeVisible(const std::string& s) {
 }
 
 } // namespace
-
-int kernelSelfTest() {
-    std::mt19937 rng(20261223);
-    std::uniform_real_distribution<float> uf(-1.f, 1.f);
-    std::uniform_int_distribution<int> ui(-128, 127);
-    const int n = 1024;
-    std::vector<float> x((size_t)n);
-    for (auto& v : x) v = uf(rng);
-    double maxErr = 0.0;
-
-    // F32 行点积与向量点积 / 加权累加
-    std::vector<float> wf((size_t)n);
-    for (auto& v : wf) v = uf(rng);
-    float ref = ggmlDotRowScalar(0, reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
-    float got = kernels::dotF32(reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
-    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
-    float vr = 0.f;
-    for (int i = 0; i < n; i++) vr += wf[(size_t)i] * x[(size_t)i];
-    maxErr = std::fmax(maxErr, (double)fabsf(vr - kernels::vecDotF32(wf.data(), x.data(), n)));
-    std::vector<float> y0((size_t)n), y1((size_t)n);
-    for (int i = 0; i < n; i++) y0[(size_t)i] = y1[(size_t)i] = uf(rng);
-    for (int i = 0; i < n; i++) y0[(size_t)i] += 0.37f * wf[(size_t)i];
-    kernels::vecScaleAdd(y1.data(), wf.data(), 0.37f, n);
-    for (int i = 0; i < n; i++) maxErr = std::fmax(maxErr, (double)fabsf(y0[(size_t)i] - y1[(size_t)i]));
-
-    // F16 行（构造合法偏小 fp16 位型）
-    std::vector<uint16_t> wh((size_t)n);
-    for (int i = 0; i < n; i++) {
-        const uint16_t sign = (uint16_t)((rng() & 1u) << 15);
-        const uint16_t exp = (uint16_t)((7 + (int)(rng() % 8u)) << 10);
-        const uint16_t mant = (uint16_t)(rng() & 0x3FFu);
-        wh[(size_t)i] = (uint16_t)(sign | exp | mant);
-    }
-    ref = ggmlDotRowScalar(1, reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
-    got = kernels::dotF16(reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
-    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
-
-    // Q8_0 / Q4_0 块行
-    const int nb = n / 32;
-    const uint16_t dHalf = 0x2400; // 0.015625
-    std::vector<uint8_t> wq((size_t)nb * 34);
-    for (int b = 0; b < nb; b++) {
-        std::memcpy(&wq[(size_t)b * 34], &dHalf, 2);
-        for (int j = 0; j < 32; j++) wq[(size_t)b * 34 + 2 + j] = (uint8_t)(int8_t)ui(rng);
-    }
-    ref = ggmlDotRowScalar(8, wq.data(), x.data(), n);
-    got = kernels::dotQ8_0(wq.data(), x.data(), n);
-    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
-
-    std::vector<uint8_t> w4((size_t)nb * 18);
-    for (int b = 0; b < nb; b++) {
-        std::memcpy(&w4[(size_t)b * 18], &dHalf, 2);
-        for (int j = 0; j < 16; j++) w4[(size_t)b * 18 + 2 + j] = (uint8_t)(rng() & 0xFFu);
-    }
-    ref = ggmlDotRowScalar(2, w4.data(), x.data(), n);
-    got = kernels::dotQ4_0(w4.data(), x.data(), n);
-    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
-
-    // Q4_K super-block: 256 values / 144 bytes (d=dmin=2^-8, random 6-bit scale/min bytes and 4-bit quants)
-    const int nk = 256;
-    std::vector<uint8_t> wk((size_t)nk / 256 * 144);
-    const uint16_t dkHalf = 0x1C00; // 2^-8
-    for (int b = 0; b < nk / 256; b++) {
-        uint8_t* blk = wk.data() + (size_t)b * 144;
-        std::memcpy(blk, &dkHalf, 2);
-        std::memcpy(blk + 2, &dkHalf, 2);
-        for (int j = 0; j < 12; j++) blk[4 + j] = (uint8_t)(rng() & 0xFFu);
-        for (int j = 0; j < 128; j++) blk[16 + j] = (uint8_t)(rng() & 0xFFu);
-    }
-    std::vector<float> xk((size_t)nk);
-    for (auto& v : xk) v = uf(rng);
-    ref = ggmlDotRowScalar(12, wk.data(), xk.data(), nk);
-    got = kernels::dotQ4_K(wk.data(), xk.data(), nk);
-    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
-
-    const bool pass = maxErr < 2e-3;
-    printf("[selftest] simd=%s maxAbsDiff=%.3e %s\n", kernels::avx2Enabled() ? "avx2" : "scalar", maxErr,
-           pass ? "PASS" : "FAIL");
-    return pass ? 0 : 1;
-}
 
 int main(int argc, char** argv) {
     std::vector<std::string> args;
@@ -306,25 +263,45 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (selfTestMode) return kernelSelfTest();
+    if (selfTestMode) {
+        int simd = 0;
+        double maxErr = 0.0;
+        const int rc = fvKernelSelfTest(&simd, &maxErr);
+        const bool pass = rc == 0;
+        printf("[selftest] simd=%s maxAbsDiff=%.3e %s\n", simd ? "avx2" : "scalar", maxErr,
+               pass ? "PASS" : "FAIL");
+        return pass ? 0 : 1;
+    }
     if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode)) {
         usage();
         return 1;
     }
 
     try {
-        FrostMolModel model;
+        char err[512] = {0};
         auto t0 = std::chrono::steady_clock::now();
-        model.load(modelPath, threads, maxCtx);
+        std::unique_ptr<FvContext, FvContextDeleter> ctx(
+            fvCreate(modelPath.c_str(), threads, maxCtx, err, (int)sizeof err));
         auto t1 = std::chrono::steady_clock::now();
-        const ModelConfig& cfg = model.cfg();
+        if (!ctx) {
+            fprintf(stderr, "错误: %s\n", err);
+            return 1;
+        }
+        FvModelInfo info;
+        if (fvModelInfo(ctx.get(), &info) != 0) {
+            fprintf(stderr, "错误: 无法读取模型元数据\n");
+            return 1;
+        }
+        const int vocabSize = info.vocabSize;
+        const int nCtx = info.contextLength;
         fprintf(stderr,
                 "[load] %.2fs threads=%d simd=%s via=%s arch=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nHeadDim=%d nFfn=%d expert=%d/%d ctx=%d tied=%d kvFp16=%d kvWin=%d\n",
-                std::chrono::duration<double>(t1 - t0).count(), model.threadCount(),
-                kernels::avx2Enabled() ? "avx2" : "scalar", model.weightsMapped() ? "mmap" : "read",
-                cfg.arch == ModelArch::FrostMol ? "frostmol" : "fimbulvetr", cfg.nVocab, cfg.nLayer, cfg.nEmbd,
-                cfg.nHead, cfg.nHeadKv, cfg.headDim, cfg.nFfn, cfg.nExpertUsed, cfg.nExpert, cfg.nCtx,
-                cfg.tieWordEmbeddings ? 1 : 0, cfg.kvFp16 ? 1 : 0, cfg.kvWindow);
+                std::chrono::duration<double>(t1 - t0).count(), fvThreadCount(ctx.get()),
+                fvSimdAvx2(ctx.get()) ? "avx2" : "scalar", info.weightsMapped ? "mmap" : "read",
+                info.arch == 0 ? "frostmol" : "fimbulvetr", vocabSize, info.layerCount, info.embeddingLength,
+                info.headCount, info.headCountKv, info.headDim, info.feedForwardLength,
+                info.expertUsedCount, info.expertCount, nCtx, info.tieWordEmbeddings, info.kvFp16,
+                info.kvWindow);
 
         if (idsMode) {
             std::vector<int> ids;
@@ -344,25 +321,30 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "--ids 为空\n");
                 return 1;
             }
-            model.reset();
-            model.prefill(ids, 0);
+            fvReset(ctx.get());
+            const float* lg = fvPrefill(ctx.get(), ids.data(), (int)ids.size(), 0);
+            if (!lg) {
+                fprintf(stderr, "错误: prefill 失败\n");
+                return 1;
+            }
             if (dumpLogits) {
-                const std::vector<float>& lg = model.logits();
                 printf("logits");
-                for (float v : lg) printf(" %.9g", (double)v);
+                for (int i = 0; i < vocabSize; i++) printf(" %.9g", (double)lg[i]);
                 printf("\n");
             }
             return 0;
         }
 
-        const Tokenizer& tok = model.tok();
+        const int imStartId = fvTokenId(ctx.get(), "<|im_start|>");
+        const int imEndId = fvTokenId(ctx.get(), "<|im_end|>");
+        const int eotId = fvTokenId(ctx.get(), "<|endoftext|>");
 
         if (tokenizeMode) {
-            std::vector<int> ids = tok.encode(prompt);
+            std::vector<int> ids = encodeText(ctx.get(), prompt, 1);
             printf("tokens: %zu\n", ids.size());
             for (int id : ids) {
-                std::string piece = tok.decode({id}, false);
-                std::string raw = tok.rawToken(id);
+                std::string piece = decodeIds(ctx.get(), std::vector<int>{id}, 0);
+                std::string raw = rawTokenText(ctx.get(), id);
                 std::string hex;
                 for (unsigned char c : raw) {
                     char b[4];
@@ -370,9 +352,9 @@ int main(int argc, char** argv) {
                     hex += b;
                 }
                 printf("  %6d  [%s]  rawHex=%s%s\n", id, escapeVisible(piece).c_str(), hex.c_str(),
-                       tok.isSpecialId(id) ? "  (special)" : "");
+                       fvIsSpecialId(ctx.get(), id) == 1 ? "  (special)" : "");
             }
-            std::string back = tok.decode(ids, false);
+            std::string back = decodeIds(ctx.get(), ids, 0);
             printf("roundtrip: %s\n", back == prompt ? "OK" : "MISMATCH");
             return back == prompt ? 0 : 2;
         }
@@ -392,12 +374,12 @@ int main(int argc, char** argv) {
             std::vector<int> cachedIds;
             bool cacheValid = false;
             std::mt19937_64 chatRng(seed);
-            const int stopId = tok.imEndId;
+            const int stopId = imEndId;
             // Turn framing pieces, encoded once and reused every turn.
             std::vector<int> systemIds = systemOverrideSet
-                ? tok.encode("<|im_start|>system\n" + systemOverride + "<|im_end|>\n")
+                ? encodeText(ctx.get(), "<|im_start|>system\n" + systemOverride + "<|im_end|>\n", 1)
                 : std::vector<int>();
-            std::vector<int> closeIds = tok.encode("<|im_end|>\n");
+            std::vector<int> closeIds = encodeText(ctx.get(), "<|im_end|>\n", 1);
             printf("%s · Fimbulvetr 本地对话（模型: %s）\n命令: /exit 退出  /reset 清空会话  /help 帮助\n",
                    chatName.c_str(), modelPath.c_str());
             for (;;) {
@@ -415,7 +397,7 @@ int main(int argc, char** argv) {
                 if (line == "/reset") {
                     hist.clear();
                     cachedIds.clear();
-                    model.reset();
+                    fvReset(ctx.get());
                     cacheValid = false;
                     printf("(会话已清空)\n");
                     continue;
@@ -427,12 +409,14 @@ int main(int argc, char** argv) {
 
                 // New user turn framing (everything after the cached prefix).
                 std::vector<int> userSpan =
-                    tok.encode("<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n");
+                    encodeText(ctx.get(), "<|im_start|>user\n" + line + "<|im_end|>\n<|im_start|>assistant\n", 1);
 
                 // Token length of one stored turn: framing + answer + closer.
                 auto spanLen = [&](size_t k) -> size_t {
-                    size_t t = tok.encode("<|im_start|>user\n" + hist[k].user +
-                                          "<|im_end|>\n<|im_start|>assistant\n").size();
+                    size_t t = encodeText(ctx.get(),
+                                          "<|im_start|>user\n" + hist[k].user +
+                                              "<|im_end|>\n<|im_start|>assistant\n", 1)
+                                   .size();
                     return t + hist[k].answerIds.size() + closeIds.size();
                 };
                 // Full context length if the oldest `base` turns were dropped.
@@ -443,9 +427,9 @@ int main(int argc, char** argv) {
                 };
                 // 超出上下文时从最早的轮次开始丢弃
                 size_t base = 0;
-                while (base < hist.size() && (int)totalLen(base) + maxTokens > cfg.nCtx) base++;
-                if ((int)totalLen(base) + maxTokens > cfg.nCtx) {
-                    printf("输入过长（约 %zu tokens >= ctx %d），请缩短输入或增大 --ctx\n", totalLen(base), cfg.nCtx);
+                while (base < hist.size() && (int)totalLen(base) + maxTokens > nCtx) base++;
+                if ((int)totalLen(base) + maxTokens > nCtx) {
+                    printf("输入过长（约 %zu tokens >= ctx %d），请缩短输入或增大 --ctx\n", totalLen(base), nCtx);
                     continue;
                 }
                 if (base > 0) printf("(丢弃最早 %zu 轮对话)\n", base);
@@ -463,8 +447,9 @@ int main(int argc, char** argv) {
                 } else {
                     full = systemIds;
                     for (size_t k = base; k < hist.size(); k++) {
-                        std::vector<int> span = tok.encode("<|im_start|>user\n" + hist[k].user +
-                                                           "<|im_end|>\n<|im_start|>assistant\n");
+                        std::vector<int> span = encodeText(ctx.get(),
+                                                           "<|im_start|>user\n" + hist[k].user +
+                                                               "<|im_end|>\n<|im_start|>assistant\n", 1);
                         span.insert(span.end(), hist[k].answerIds.begin(), hist[k].answerIds.end());
                         span.insert(span.end(), closeIds.begin(), closeIds.end());
                         full.insert(full.end(), span.begin(), span.end());
@@ -475,35 +460,49 @@ int main(int argc, char** argv) {
                 auto tg0 = std::chrono::steady_clock::now();
                 size_t prefillCount;
                 int pos;
+                const float* logits;
                 if (cacheReuse) {
-                    pos = model.prefill(delta, (int)cachedIds.size());
+                    const int startPos = (int)cachedIds.size();
+                    logits = fvPrefill(ctx.get(), delta.data(), (int)delta.size(), startPos);
+                    if (!logits) {
+                        fprintf(stderr, "错误: prefill 失败（pos %d + %zu）\n", startPos, delta.size());
+                        return 1;
+                    }
                     cachedIds.insert(cachedIds.end(), delta.begin(), delta.end());
                     prefillCount = delta.size();
                 } else {
-                    model.reset();
-                    pos = model.prefill(full, 0);
+                    fvReset(ctx.get());
+                    logits = fvPrefill(ctx.get(), full.data(), (int)full.size(), 0);
+                    if (!logits) {
+                        fprintf(stderr, "错误: prefill 失败（%zu tokens）\n", full.size());
+                        return 1;
+                    }
                     cachedIds = full;
                     prefillCount = full.size();
                 }
+                pos = fvPast(ctx.get());
                 cacheValid = true;
-                const std::vector<float>* logits = &model.logits();
                 auto tgPre = std::chrono::steady_clock::now();
                 printf("%s> ", chatName.c_str());
                 fflush(stdout);
                 std::string answer;
                 std::vector<int> answerIds;
                 int gen = 0;
-                for (int n = 0; n < maxTokens && pos < cfg.nCtx; n++) {
-                    int nextId = sampleToken(*logits, temp, topK, topP, chatRng);
-                    if (nextId == stopId || nextId == tok.eotId) break;
-                    if (!tok.isSpecialId(nextId)) {
-                        std::string piece = tok.decode({nextId}, true);
+                for (int n = 0; n < maxTokens && pos < nCtx; n++) {
+                    int nextId = sampleToken(logits, vocabSize, temp, topK, topP, chatRng);
+                    if (nextId == stopId || nextId == eotId) break;
+                    if (fvIsSpecialId(ctx.get(), nextId) != 1) {
+                        std::string piece = decodeIds(ctx.get(), std::vector<int>{nextId}, 1);
                         fwrite(piece.data(), 1, piece.size(), stdout);
                         fflush(stdout);
                         answer += piece;
                     }
                     gen++;
-                    logits = &model.forward(nextId, pos);
+                    logits = fvForward(ctx.get(), nextId, pos);
+                    if (!logits) {
+                        fprintf(stderr, "错误: forward 失败（pos %d）\n", pos);
+                        return 1;
+                    }
                     pos++;
                     // keep cache bookkeeping in sync with what was forwarded
                     cachedIds.push_back(nextId);
@@ -526,45 +525,53 @@ int main(int argc, char** argv) {
 
         // 组装输入：默认 ChatML 模板（与自研模型 SFT 一致）
         std::string full = prompt;
-        if (!rawMode && tok.imStartId >= 0 && tok.imEndId >= 0) {
+        if (!rawMode && imStartId >= 0 && imEndId >= 0) {
             full.clear();
             if (systemOverrideSet) {
                 full += "<|im_start|>system\n" + systemOverride + "<|im_end|>\n";
             }
             full += "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n";
         }
-        std::vector<int> ids = tok.encode(full);
+        std::vector<int> ids = encodeText(ctx.get(), full, 1);
         if (ids.empty()) {
             fprintf(stderr, "分词结果为空\n");
             return 1;
         }
-        if ((int)ids.size() >= cfg.nCtx) {
-            fprintf(stderr, "输入过长: %zu tokens >= ctx %d，请增大 --ctx\n", ids.size(), cfg.nCtx);
+        if ((int)ids.size() >= nCtx) {
+            fprintf(stderr, "输入过长: %zu tokens >= ctx %d，请增大 --ctx\n", ids.size(), nCtx);
             return 1;
         }
 
-        model.reset();
+        fvReset(ctx.get());
         auto tg0 = std::chrono::steady_clock::now();
         // Batch prefill: transformer body for every prompt token, lm_head
-        // projected once at the end (see FrostMolModel::prefill).
-        int pos = model.prefill(ids, 0);
-        const std::vector<float>* logits = &model.logits();
+        // projected once at the end (see fvPrefill).
+        const float* logits = fvPrefill(ctx.get(), ids.data(), (int)ids.size(), 0);
+        if (!logits) {
+            fprintf(stderr, "错误: prefill 失败\n");
+            return 1;
+        }
+        int pos = fvPast(ctx.get());
         auto tgPre = std::chrono::steady_clock::now();
         if (fprintf(stderr, "[prompt] %zu tokens encoded\n", ids.size()) < 0) return 1;
 
         std::mt19937_64 rng(seed);
-        const int stopEnd = (!rawMode) ? tok.imEndId : -1;
+        const int stopEnd = (!rawMode) ? imEndId : -1;
         int gen = 0;
-        for (int n = 0; n < maxTokens && pos < cfg.nCtx; n++) {
-            int nextId = sampleToken(*logits, temp, topK, topP, rng);
-            if (nextId == stopEnd || nextId == tok.eotId) break;
-            if (!tok.isSpecialId(nextId)) {
-                std::string piece = tok.decode({nextId}, true);
+        for (int n = 0; n < maxTokens && pos < nCtx; n++) {
+            int nextId = sampleToken(logits, vocabSize, temp, topK, topP, rng);
+            if (nextId == stopEnd || nextId == eotId) break;
+            if (fvIsSpecialId(ctx.get(), nextId) != 1) {
+                std::string piece = decodeIds(ctx.get(), std::vector<int>{nextId}, 1);
                 fwrite(piece.data(), 1, piece.size(), stdout);
                 fflush(stdout);
             }
             gen++;
-            logits = &model.forward(nextId, pos);
+            logits = fvForward(ctx.get(), nextId, pos);
+            if (!logits) {
+                fprintf(stderr, "错误: forward 失败（pos %d）\n", pos);
+                return 1;
+            }
             pos++;
         }
         printf("\n");

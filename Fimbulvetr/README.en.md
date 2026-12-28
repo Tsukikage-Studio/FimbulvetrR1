@@ -136,6 +136,9 @@ Batch and prefix-reuse entry points (same ABI):
 - `int fvSetPrefix(ctx, ids, n)`: runs a fixed prefix (system prompt / persona) once and snapshots its KV rows + logits; every following `fvReset(ctx)` rewinds to the prefix instead of clearing, so new sessions only prefill the suffix (`fvPrefixLength` queries it; `n == 0` clears it).
 - `int fvPast(ctx)` / `const float* fvLogits(ctx)`: current cache position and most recent logits.
 - `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`: MoE per-expert routed-token counters (all zeros for dense models).
+- `int fvModelInfo(ctx, &info)`: one-shot read-only metadata snapshot (arch / vocab and shapes / expert width / context / tied embeddings / kvFp16 / kvWindow / `weightsMapped`); the CLI `[load]` log and context-limit checks read from it.
+- `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`: vocabulary queries (token string -> id, special-token check, raw vocabulary string).
+- `int fvKernelSelfTest(&simd, &maxErr)`: SIMD vs scalar kernel self-test (no model needed; `--selftest` calls it).
 - Environment switches: `FIMBULVETR_KV_FP16=1` enables fp16 KV cache (roughly halves cache traffic); `FIMBULVETR_KV_WINDOW=N` enables sliding-window attention over the last N tokens (ring buffer); `fvKvFp16` / `fvKvWindow` report the active settings.
 
 ## Correctness Notes
@@ -178,14 +181,13 @@ Each token reads about 525 MB of weights (24 layers + 151,936×896 lm_head, Q8_0
 - Q4_0 (62.9MB vs Q8_0 117MB): decode ≈ 151 tok/s (vs 137 tok/s Q8_0, from halved bandwidth)
 - Q4_K (62.9MB, same size as Q4_0, extra 6-bit scale/min precision): same-session 64-token decode ≈ 140–175 tok/s (Q4_0 ≈ 185–200, Q8_0 ≈ 82–93; short runs fluctuate); one extra `d·sc·q − dmin·m` FMA per block makes it slightly slower than Q4_0
 - mmap loading: 117MB Q8_0 load 0.12–0.14s → 0.02–0.03s (no whole-file heap copy; pages faulted in on demand and shared through the OS page cache, benefit grows with weight size); `FIMBULVETR_NO_MMAP=1` forces whole-file read for A/B, `[load]` log `via=mmap|read` shows the path taken
-- Engineering: `/W4` zero warnings; ASan (Debug) all green for host self-test + kernel self-test + multi-turn chat; `host_selftest` pure-C host covers the full ABI (fvCreate / two-pass Encode / Forward generation loop / two-pass Decode / Reset deterministic replay / error path / Destroy)
+- Engineering: `/W4` zero warnings; ASan (Debug) all green for host self-test + kernel self-test + multi-turn chat; `host_selftest` pure-C host covers the full ABI (fvCreate / two-pass Encode / Forward generation loop / two-pass Decode / fvModelInfo / vocabulary queries / fvKernelSelfTest / Reset deterministic replay / error path / Destroy); the CLI (`main.cpp`) only includes `fimbulvetr.h` and uses the same C ABI as any host
 
 ## Limitations
 
 - Architecture: `frostmol` (dense GQA + RoPE + SwiGLU, optional per-head Q/K RMSNorm) and `fimbulvetr` (MLA + MoE); shapes come from GGUF metadata. `fimbulvetr` is verified with tiny fixtures and the numpy reference only — no self-trained MLA weights yet, and the dense vs MoE training A/B has not been run.
 - Quantization: weight formats supported are F32 / F16 / Q8_0 / Q4_0 / Q4_K; other K-quant variants (Q5_K / Q6_K etc.) are not implemented. The `fimbulvetr` fixture uses F32/F16 only because its tiny dims are not block-aligned; the engine uses the same quantized row kernels for both architectures.
 - Prefill runs the transformer body token by token (no batched GEMM); `--chat` does incremental prefix KV per turn, single-shot `-p` always cold-starts; no GPU backend.
-- `main.cpp` still calls the internal model class directly and has not yet been switched to `fimbulvetr.h` (to be handled together in P1).
 
 ## Milestones
 
@@ -202,8 +204,8 @@ P0 (boundary split + C ABI) → P1 (prefix KV cache, batched prefill, Q4_0 / Q4_
 | `src/parallel.h` | Spin-first persistent thread pool: atomic task queue with dynamic chunking; main thread participates |
 | `src/tokenizer.h/.cpp` | Byte-level BPE: GPT-2 byte mapping, pre-tokenization, merge lookup, special tokens, chat_template |
 | `src/model.h/.cpp` | Model layer: dispatches on `general.architecture` to `frostmol` (Embedding / RMSNorm / RoPE / GQA / SwiGLU / lm_head, optional QK-RMSNorm) or `fimbulvetr` (MLA + MoE routing / shared experts / load statistics); KV cache (fp32/fp16, sliding-window ring buffer, prefix snapshot and rewind) |
-| `src/fimbulvetr.h/.cpp` | Stable C ABI: `FvContext` lifecycle, encode/decode, `fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`, expert load statistics; exposes no C++ types |
-| `src/main.cpp` | CLI argument parsing, ChatML assembly, sampler, streaming output, wide-char input to UTF-8, `--ids`/`--dump-logits`, kernel self-test |
+| `src/fimbulvetr.h/.cpp` | Stable C ABI: `FvContext` lifecycle, encode/decode, `fvModelInfo`, vocabulary queries (`fvTokenId`/`fvIsSpecialId`/`fvRawToken`), `fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`, expert load statistics, `fvKernelSelfTest`; exposes no C++ types |
+| `src/main.cpp` | CLI argument parsing, ChatML assembly, sampler, streaming output, wide-char input to UTF-8, `--ids`/`--dump-logits`; only includes `fimbulvetr.h` and calls the engine exclusively through the C ABI |
 | `bench/bench.py` | Performance regression benchmark: parses CLI timing lines, emits JSON, supports AVX2/scalar A/B and baseline thresholds |
 | `bench/parity.py` | Numerical parity: pure numpy reference forward (frostmol/qkNorm, fimbulvetr MLA+MoE, sliding window, fp16 KV) vs engine `--dump-logits` |
 

@@ -8,14 +8,17 @@
 #include "fimbulvetr.h"
 
 #include <cstdarg>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "kernels.h"
 #include "model.h"
+#include "quant.h"
 
 struct FvContext {
     FrostMolModel model;
@@ -82,6 +85,31 @@ int fvKvFp16(const FvContext* ctx) { return ctx ? (ctx->model.kvFp16() ? 1 : 0) 
 
 int fvKvWindow(const FvContext* ctx) { return ctx ? ctx->model.kvWindow() : 0; }
 
+int fvModelInfo(const FvContext* ctx, FvModelInfo* out) {
+    if (!ctx || !out) return -1;
+    try {
+        const ModelConfig& c = ctx->model.cfg();
+        out->arch = (int)c.arch;
+        out->vocabSize = c.nVocab;
+        out->layerCount = c.nLayer;
+        out->embeddingLength = c.nEmbd;
+        out->headCount = c.nHead;
+        out->headCountKv = c.nHeadKv;
+        out->headDim = c.headDim;
+        out->feedForwardLength = c.nFfn;
+        out->expertCount = c.nExpert;
+        out->expertUsedCount = c.nExpertUsed;
+        out->contextLength = c.nCtx;
+        out->tieWordEmbeddings = c.tieWordEmbeddings ? 1 : 0;
+        out->kvFp16 = c.kvFp16 ? 1 : 0;
+        out->kvWindow = c.kvWindow;
+        out->weightsMapped = ctx->model.weightsMapped() ? 1 : 0;
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 int fvEncode(const FvContext* ctx, const char* text, int parseSpecial, int* outIds, int maxIds) {
     if (!ctx || !text) return -1;
     try {
@@ -101,6 +129,37 @@ int fvDecode(const FvContext* ctx, const int* ids, int nIds, int skipSpecial, ch
     try {
         std::vector<int> v(ids, ids + nIds);
         std::string s = ctx->model.tok().decode(v, skipSpecial != 0);
+        int need = (int)s.size() + 1;
+        if (!outBuf || outCap < need) return -need;
+        std::memcpy(outBuf, s.c_str(), (size_t)need);
+        return (int)s.size();
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvTokenId(const FvContext* ctx, const char* token) {
+    if (!ctx || !token) return -1;
+    try {
+        return ctx->model.tok().tokenId(std::string(token));
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvIsSpecialId(const FvContext* ctx, int id) {
+    if (!ctx) return -1;
+    try {
+        return ctx->model.tok().isSpecialId(id) ? 1 : 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvRawToken(const FvContext* ctx, int id, char* outBuf, int outCap) {
+    if (!ctx || id < 0) return -1;
+    try {
+        const std::string& s = ctx->model.tok().rawToken(id);
         int need = (int)s.size() + 1;
         if (!outBuf || outCap < need) return -need;
         std::memcpy(outBuf, s.c_str(), (size_t)need);
@@ -169,6 +228,85 @@ int fvExpertLoads(const FvContext* ctx, uint64_t* out, int cap) {
 
 void fvClearExpertStats(FvContext* ctx) {
     if (ctx) ctx->model.clearExpertStats();
+}
+
+int fvKernelSelfTest(int* outSimdAvx2, double* outMaxAbsDiff) {
+    std::mt19937 rng(20261223);
+    std::uniform_real_distribution<float> uf(-1.f, 1.f);
+    std::uniform_int_distribution<int> ui(-128, 127);
+    const int n = 1024;
+    std::vector<float> x((size_t)n);
+    for (auto& v : x) v = uf(rng);
+    double maxErr = 0.0;
+
+    // F32 row dot product, vector dot product and weighted accumulation.
+    std::vector<float> wf((size_t)n);
+    for (auto& v : wf) v = uf(rng);
+    float ref = ggmlDotRowScalar(0, reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
+    float got = kernels::dotF32(reinterpret_cast<const uint8_t*>(wf.data()), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+    float vr = 0.f;
+    for (int i = 0; i < n; i++) vr += wf[(size_t)i] * x[(size_t)i];
+    maxErr = std::fmax(maxErr, (double)fabsf(vr - kernels::vecDotF32(wf.data(), x.data(), n)));
+    std::vector<float> y0((size_t)n), y1((size_t)n);
+    for (int i = 0; i < n; i++) y0[(size_t)i] = y1[(size_t)i] = uf(rng);
+    for (int i = 0; i < n; i++) y0[(size_t)i] += 0.37f * wf[(size_t)i];
+    kernels::vecScaleAdd(y1.data(), wf.data(), 0.37f, n);
+    for (int i = 0; i < n; i++) maxErr = std::fmax(maxErr, (double)fabsf(y0[(size_t)i] - y1[(size_t)i]));
+
+    // F16 rows (constructed with valid small fp16 bit patterns).
+    std::vector<uint16_t> wh((size_t)n);
+    for (int i = 0; i < n; i++) {
+        const uint16_t sign = (uint16_t)((rng() & 1u) << 15);
+        const uint16_t exp = (uint16_t)((7 + (int)(rng() % 8u)) << 10);
+        const uint16_t mant = (uint16_t)(rng() & 0x3FFu);
+        wh[(size_t)i] = (uint16_t)(sign | exp | mant);
+    }
+    ref = ggmlDotRowScalar(1, reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
+    got = kernels::dotF16(reinterpret_cast<const uint8_t*>(wh.data()), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    // Q8_0 / Q4_0 block rows.
+    const int nb = n / 32;
+    const uint16_t dHalf = 0x2400; // 0.015625
+    std::vector<uint8_t> wq((size_t)nb * 34);
+    for (int b = 0; b < nb; b++) {
+        std::memcpy(&wq[(size_t)b * 34], &dHalf, 2);
+        for (int j = 0; j < 32; j++) wq[(size_t)b * 34 + 2 + j] = (uint8_t)(int8_t)ui(rng);
+    }
+    ref = ggmlDotRowScalar(8, wq.data(), x.data(), n);
+    got = kernels::dotQ8_0(wq.data(), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    std::vector<uint8_t> w4((size_t)nb * 18);
+    for (int b = 0; b < nb; b++) {
+        std::memcpy(&w4[(size_t)b * 18], &dHalf, 2);
+        for (int j = 0; j < 16; j++) w4[(size_t)b * 18 + 2 + j] = (uint8_t)(rng() & 0xFFu);
+    }
+    ref = ggmlDotRowScalar(2, w4.data(), x.data(), n);
+    got = kernels::dotQ4_0(w4.data(), x.data(), n);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    // Q4_K super-block: 256 values / 144 bytes (d=dmin=2^-8, random 6-bit scale/min bytes and 4-bit quants)
+    const int nk = 256;
+    std::vector<uint8_t> wk((size_t)nk / 256 * 144);
+    const uint16_t dkHalf = 0x1C00; // 2^-8
+    for (int b = 0; b < nk / 256; b++) {
+        uint8_t* blk = wk.data() + (size_t)b * 144;
+        std::memcpy(blk, &dkHalf, 2);
+        std::memcpy(blk + 2, &dkHalf, 2);
+        for (int j = 0; j < 12; j++) blk[4 + j] = (uint8_t)(rng() & 0xFFu);
+        for (int j = 0; j < 128; j++) blk[16 + j] = (uint8_t)(rng() & 0xFFu);
+    }
+    std::vector<float> xk((size_t)nk);
+    for (auto& v : xk) v = uf(rng);
+    ref = ggmlDotRowScalar(12, wk.data(), xk.data(), nk);
+    got = kernels::dotQ4_K(wk.data(), xk.data(), nk);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
+    if (outSimdAvx2) *outSimdAvx2 = kernels::avx2Enabled() ? 1 : 0;
+    if (outMaxAbsDiff) *outMaxAbsDiff = maxErr;
+    return maxErr < 2e-3 ? 0 : 1;
 }
 
 } // extern "C"
