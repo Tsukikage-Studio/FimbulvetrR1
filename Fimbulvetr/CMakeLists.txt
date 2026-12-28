@@ -9,11 +9,24 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FIMBULVETR_W4 "MSVC /W4 warning level" ON)
 option(FIMBULVETR_ASAN "AddressSanitizer (MSVC, Debug config only)" OFF)
 
-# x86 detection for the AVX2 translation unit (empty/scalar on ARM hosts).
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|X86)$")
+# x86 detection for the AVX2 translation unit (scalar-only on ARM hosts).
+# Single source of truth: FIMBULVETR_X86 is injected as a compile definition
+# into fimbulvetr_core and kernels.h only falls back to compiler predefines
+# when built outside CMake, so flags and preprocessor guard never disagree.
+set(FIMBULVETR_X86 OFF)
+set(_fv_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _fv_osx_arch_count)
+    if(_fv_osx_arch_count EQUAL 1)
+        set(_fv_arch "${CMAKE_OSX_ARCHITECTURES}")
+    else()
+        # Universal binary: one flag set must serve every slice, stay scalar.
+        set(_fv_arch "")
+    endif()
+endif()
+string(TOLOWER "${_fv_arch}" _fv_arch)
+if(_fv_arch MATCHES "^(x86_64|amd64|x86|i[3-6]86)$")
     set(FIMBULVETR_X86 ON)
-else()
-    set(FIMBULVETR_X86 OFF)
 endif()
 
 if(MSVC)
@@ -43,6 +56,11 @@ target_include_directories(fimbulvetr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 # ThreadPool uses std::thread; Linux needs -pthread through Threads::Threads.
 find_package(Threads REQUIRED)
 target_link_libraries(fimbulvetr_core PUBLIC Threads::Threads)
+if(FIMBULVETR_X86)
+    target_compile_definitions(fimbulvetr_core PUBLIC FIMBULVETR_X86=1)
+else()
+    target_compile_definitions(fimbulvetr_core PUBLIC FIMBULVETR_X86=0)
+endif()
 
 # CLI 只是 fimbulvetr_core 的一个调用方；后续 UE 插件 FimbulvetrRuntime 同样直接链 fimbulvetr_core
 add_executable(fimbulvetr src/main.cpp)
@@ -61,7 +79,7 @@ if(MSVC)
         set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     endif()
 else()
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|X86)$")
+    if(FIMBULVETR_X86)
         set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     endif()
 endif()
