@@ -77,7 +77,7 @@ REM Windows CMD (use the venv interpreter if bare python is the Store stub)
 - Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
 - Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%
 - Refresh baseline: add `--save-baseline bench/baseline.json`
-- CI (`.github/workflows/ci.yml`): full Ubuntu + Windows builds and tests, plus a lightweight macOS scalar job (`--selftest` + `host_selftest`, covering the scalar fallback for Apple Silicon / universal binaries); the full jobs run `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
+- CI (`.github/workflows/ci.yml`): full Ubuntu + Windows builds and tests, plus a lightweight macOS job (`macos-15-intel`: Apple Clang x86_64 build + `--selftest` + `host_selftest`) and a scalar-only compile check on Ubuntu with `FIMBULVETR_X86=0` (covering the non-x86 preprocessor branch); the full jobs run `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
 
 ## Usage (CLI)
 

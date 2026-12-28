@@ -77,7 +77,7 @@ REM Windows CMD（裸 python 若是 Store 空壳请用下面 venv 解释器）
 - 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
 - 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%
 - 更新基线：加 `--save-baseline bench/baseline.json`
-- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 全量构建与测试，另加 macOS 标量轻量档（`--selftest` + `host_selftest`，覆盖 Apple Silicon / 通用二进制的标量回退）；全量档含 `--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K / Fimbulvetr / fp16 KV）、数值对拍（`bench/parity.py`：QK-Norm / fimbulvetr MLA+MoE / 滑窗 / fp16 KV）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
+- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 全量构建与测试，另加 macOS 轻量档（`macos-15-intel`：Apple Clang x86_64 构建 + `--selftest` + `host_selftest`）与 Ubuntu 上的 `FIMBULVETR_X86=0` 纯标量编译检查（覆盖非 x86 预编译分支）；全量档含 `--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K / Fimbulvetr / fp16 KV）、数值对拍（`bench/parity.py`：QK-Norm / fimbulvetr MLA+MoE / 滑窗 / fp16 KV）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
 
 ## 用法（CLI）
 
