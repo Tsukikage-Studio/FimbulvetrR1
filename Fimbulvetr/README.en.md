@@ -29,12 +29,21 @@ An in-house local CPU inference engine for the FrostMol LLM (pure C++20, zero th
 
 ## Build
 
+Linux / macOS (bash / zsh; g++/clang++ on Linux, Xcode Command Line Tools on macOS; AVX2 on x86_64, scalar fallback on non-x86 hosts such as Apple Silicon):
+
 ```bash
-cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Windows (VS 2022 x64; identical in CMD and PowerShell):
+
+```bat
+cmake -G "Visual Studio 17 2022" -A x64 -S . -B build
 cmake --build build --config Release
 ```
 
-Artifacts: `build/Release/fimbulvetr.exe` (CLI) and `build/Release/fimbulvetr_core.lib` (static library).
+Artifacts: Linux/macOS produce `build/fimbulvetr`, `build/host_selftest`, `build/libfimbulvetr_core.a`; Windows produces `build\Release\fimbulvetr.exe`, `build\Release\host_selftest.exe`, `build\Release\fimbulvetr_core.lib`.
 
 All engine logic lives in `fimbulvetr_core`; the stable external boundary is the pure C ABI header `src/fimbulvetr.h`. The CLI is just one caller of it. AVX2 kernels are a separate translation unit (`/arch:AVX2`), dispatched at runtime via CPUID + XGETBV and falling back to scalar when unsupported; set `FIMBULVETR_NO_AVX2=1` to force scalar for A/B comparison.
 
@@ -45,12 +54,19 @@ For architecture conventions, language boundaries, and P0/P1/P2 milestones, see 
 `FrostModel/makeTestGguf.py` generates a deterministic tiny GGUF (12 layers / d=512 / FFN 1536 / ctx 320 / byte-level vocab, ~38MB Q8_0) so loading, every quantization kernel, and the forward pass are covered without real weights; `bench/bench.py` parses the CLI's `[load]` / `[gen]` timing lines, emits JSON, and checks regressions:
 
 ```bash
-../FrostModel/.venv/Scripts/python.exe ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
-../FrostModel/.venv/Scripts/python.exe bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+# Linux / macOS (bash / zsh; needs numpy, `python3 -m pip install numpy` if missing)
+python3 ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+python3 bench/bench.py --exe build/fimbulvetr --model ../bench-fixtures/tiny-q8_0.gguf \
     --max-tokens 256 --threads 4 --baseline bench/baseline.json
 ```
 
-> On Windows, a bare `python` on PATH may resolve to the Microsoft Store alias stub (no output, exit code 49); use the project venv interpreter `../FrostModel/.venv/Scripts/python.exe` (or `py -3.9`) explicitly. The `python` on CI runners is a real interpreter.
+```bat
+REM Windows CMD (same paths work in PowerShell; use the venv interpreter if bare python is the Store stub)
+..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
+..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
+```
+
+> On Windows, a bare `python` on PATH may resolve to the Microsoft Store alias stub (no output, exit code 49); use the project venv interpreter `..\FrostModel\.venv\Scripts\python.exe` (or `py -3.9`) explicitly. On Linux/macOS use `python3` or the project venv `../FrostModel/.venv/bin/python`. Full four-step self-verification commands (Linux/macOS, Windows CMD, Windows PowerShell) are in [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) §7.
 
 - Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
 - Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%

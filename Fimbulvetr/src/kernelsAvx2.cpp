@@ -1,10 +1,13 @@
-﻿// AVX2 + FMA + F16C 内核（单独编译单元，由 CMake 附加 /arch:AVX2）
-// 仅在 kernels::avx2Enabled() 为真时被调用
+﻿// AVX2 + FMA + F16C kernels (separate TU, CMake adds /arch:AVX2 on x86).
+// Only called when kernels::avx2Enabled() is true.
+#include "kernels.h"
+
+#if FIMBULVETR_X86
+
 #include <immintrin.h>
 
 #include <cstring>
 
-#include "kernels.h"
 #include "quant.h"
 
 namespace kernels {
@@ -198,3 +201,12 @@ void vecScaleAddAvx2(float* y, const float* x, float w, int n) {
 }
 
 } // namespace kernels
+
+#else
+
+// Keep the translation unit non-empty on scalar-only targets (e.g. Apple Silicon).
+namespace kernels {
+using Avx2TuAnchor = int;
+} // namespace kernels
+
+#endif

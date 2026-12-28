@@ -9,6 +9,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FIMBULVETR_W4 "MSVC /W4 warning level" ON)
 option(FIMBULVETR_ASAN "AddressSanitizer (MSVC, Debug config only)" OFF)
 
+# x86 detection for the AVX2 translation unit (empty/scalar on ARM hosts).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|X86)$")
+    set(FIMBULVETR_X86 ON)
+else()
+    set(FIMBULVETR_X86 OFF)
+endif()
+
 if(MSVC)
     add_compile_options(/utf-8)
     # A/B 开关按设计使用 getenv（只读、启动期/每请求读取），/W4 下 C4996 属噪音
@@ -49,8 +56,12 @@ if(MSVC)
     target_compile_options(fimbulvetr_core PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(fimbulvetr PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(host_selftest PRIVATE $<$<CONFIG:Release>:/O2>)
-    # AVX2 内核单独编译单元；运行期检测不通过时不会调用
-    set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    # AVX2 kernels are an x86-only TU; ARM hosts (e.g. Apple Silicon) build scalar-only.
+    if(FIMBULVETR_X86)
+        set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
 else()
-    set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|X86)$")
+        set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
 endif()

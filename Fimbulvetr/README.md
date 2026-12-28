@@ -29,12 +29,21 @@
 
 ## 构建
 
+Linux / macOS（bash / zsh；Linux 需 g++/clang++，macOS 需 Xcode Command Line Tools；x86_64 启用 AVX2，Apple Silicon 等非 x86 主机自动走标量内核）：
+
 ```bash
-cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Windows（VS 2022 x64；CMD 与 PowerShell 命令相同）：
+
+```bat
+cmake -G "Visual Studio 17 2022" -A x64 -S . -B build
 cmake --build build --config Release
 ```
 
-产物：`build/Release/fimbulvetr.exe`（CLI）与 `build/Release/fimbulvetr_core.lib`（静态库）。
+产物：Linux/macOS 为 `build/fimbulvetr`、`build/host_selftest`、`build/libfimbulvetr_core.a`；Windows 为 `build\Release\fimbulvetr.exe`、`build\Release\host_selftest.exe`、`build\Release\fimbulvetr_core.lib`。
 
 引擎逻辑全部收在 `fimbulvetr_core`，对外稳定边界是纯 C ABI 头 `src/fimbulvetr.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FIMBULVETR_NO_AVX2=1` 可强制标量做 A/B。
 
@@ -45,12 +54,19 @@ cmake --build build --config Release
 `FrostModel/makeTestGguf.py` 生成确定性 tiny GGUF（12 层 / d=512 / FFN 1536 / ctx 320 / 字节级词表，约 38MB Q8_0），无需真实权重即可覆盖加载、全量化内核与前向；`bench/bench.py` 解析 CLI 的 `[load]` / `[gen]` 计时行输出 JSON 并做回归判定：
 
 ```bash
-../FrostModel/.venv/Scripts/python.exe ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
-../FrostModel/.venv/Scripts/python.exe bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+# Linux / macOS（bash / zsh；需 numpy，缺则 python3 -m pip install numpy）
+python3 ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+python3 bench/bench.py --exe build/fimbulvetr --model ../bench-fixtures/tiny-q8_0.gguf \
     --max-tokens 256 --threads 4 --baseline bench/baseline.json
 ```
 
-> Windows 上 PATH 里的裸 `python` 可能落在 Microsoft Store 别名空壳（运行无输出，退出码 49）；请显式用项目 venv 的 `../FrostModel/.venv/Scripts/python.exe`（或 `py -3.9`）。CI runner 里的 `python` 是真实解释器。
+```bat
+REM Windows CMD（PowerShell 路径写法相同；裸 python 若是 Store 空壳请用下面 venv 解释器）
+..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
+..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
+```
+
+> Windows 上 PATH 里的裸 `python` 可能落在 Microsoft Store 别名空壳（运行无输出，退出码 49）；请显式用项目 venv 的 `..\FrostModel\.venv\Scripts\python.exe`（或 `py -3.9`）。Linux/macOS 用 `python3` 或项目 venv 的 `../FrostModel/.venv/bin/python`。完整四步自验（Linux/macOS、Windows CMD、Windows PowerShell 三种写法）见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md) §7。
 
 - 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
 - 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%

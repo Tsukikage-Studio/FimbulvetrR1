@@ -4,6 +4,15 @@
 
 #include <cstdint>
 
+// AVX2 kernels are compiled only for x86 hosts (MSVC x64/x86 or GCC/Clang
+// x86_64/i386). Other targets (e.g. Apple Silicon) use the scalar kernels.
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))) || \
+    (!defined(_MSC_VER) && (defined(__x86_64__) || defined(__i386__)))
+#define FIMBULVETR_X86 1
+#else
+#define FIMBULVETR_X86 0
+#endif
+
 namespace kernels {
 
 // 运行期检测：是否允许调用 kernelsAvx2.cpp 中的 AVX2 内核
