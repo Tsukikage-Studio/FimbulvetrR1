@@ -44,14 +44,14 @@ python -m venv .venv
 .venv\Scripts\python.exe prepareData.py
 
 # 预训练 → SFT → DPO 对齐（可选）→ 导出 GGUF（可加 --preset 300m-deep 训练深瘦 + QK-Norm 版本）
-.venv\Scripts\python.exe train.py --targetTokens 300000000 --noCompile
-.venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt --noCompile
+.venv\Scripts\python.exe train.py --targetTokens 300000000
+.venv\Scripts\python.exe sft.py --ckpt checkpoints/final.pt --out checkpoints/sft.pt
 .venv\Scripts\python.exe makePref.py --ckpt checkpoints/sft.pt --outDir data/pref
 .venv\Scripts\python.exe dpo.py --ckpt checkpoints/sft.pt --out checkpoints/dpo.pt
 .venv\Scripts\python.exe exportGguf.py --ckpt checkpoints/sft.pt --out export/frostmol-110m-sft-q8_0.gguf --quant q8_0
 ```
 
-> `--noCompile`：`torch.compile` 在 Windows 上需要社区版 `triton-windows`；没装 triton 时必须加该开关。
+> `--noCompile`：显式关闭 `torch.compile`；缺 Triton（Windows 默认）时 train/sft/dpo 会自动回退 eager，无需该开关。
 
 ### 3. 对话
 

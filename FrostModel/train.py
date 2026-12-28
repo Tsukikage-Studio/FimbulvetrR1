@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from src.compileUtil import compileModel
 from src.data import BinDataset
 from src.model import FrostModel, ModelConfig, PRESETS, presetConfig
 
@@ -126,12 +127,8 @@ def main():
     # Compile AFTER resume-state loading: loading into a compiled wrapper
     # would need "_orig_mod."-prefixed keys. Compile runs the regular
     # transformer stack as fused kernels, typically 15-30% faster on CUDA.
-    if device.type == "cuda" and not args.noCompile:
-        try:
-            model = torch.compile(model)
-            print("[train] torch.compile enabled", flush=True)
-        except Exception as e:
-            print("[train] torch.compile unavailable, running eager: %s" % e, flush=True)
+    # compileModel degrades to eager when Triton is unavailable (Windows).
+    model = compileModel(model, device, not args.noCompile, "train")
 
     def saveCkpt(name, lastStep):
         ck = {
