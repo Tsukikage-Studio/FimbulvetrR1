@@ -204,9 +204,6 @@ void vecScaleAddAvx2(float* y, const float* x, float w, int n) {
 
 #else
 
-// Keep the translation unit non-empty on scalar-only targets (e.g. Apple Silicon).
-namespace kernels {
-using Avx2TuAnchor = int;
-} // namespace kernels
+// Scalar-only targets (32-bit x86, ARM, universal binaries): no AVX2 TU code.
 
 #endif

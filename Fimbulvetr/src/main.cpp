@@ -288,6 +288,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         FvModelInfo info;
+        info.structSize = (int)sizeof(info);
         if (fvModelInfo(ctx.get(), &info) != 0) {
             fprintf(stderr, "错误: 无法读取模型元数据\n");
             return 1;

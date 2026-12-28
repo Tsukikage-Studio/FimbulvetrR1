@@ -103,6 +103,8 @@ int main(int argc, char** argv) {
 
     /* --- metadata snapshot agrees with the scalar getters --- */
     FvModelInfo info;
+    memset(&info, 0, sizeof info);
+    info.structSize = (int)sizeof info;
     int infoRc = fvModelInfo(ctx, &info);
     failures += check(infoRc == 0, "fvModelInfo");
     failures += check(info.arch == fvArchitecture(ctx) && info.vocabSize == vocab &&
@@ -112,6 +114,10 @@ int main(int argc, char** argv) {
                       (info.weightsMapped == 0 || info.weightsMapped == 1),
                       "fvModelInfo matches scalar getters");
     failures += check(fvModelInfo(ctx, NULL) != 0, "fvModelInfo rejects NULL out");
+    FvModelInfo badInfo;
+    memset(&badInfo, 0, sizeof badInfo);
+    badInfo.structSize = (int)sizeof(int);
+    failures += check(fvModelInfo(ctx, &badInfo) != 0, "fvModelInfo rejects small structSize");
 
     /* --- two-pass encode: size query then fill --- */
     const char* prompt =
@@ -139,6 +145,9 @@ int main(int argc, char** argv) {
         free(raw);
     }
     failures += check(rawOk, "fvRawToken two-pass size");
+    /* Empty results return 0 and never collide with the -1 error code. */
+    failures += check(fvDecode(ctx, NULL, 0, 1, NULL, 0) == 0, "fvDecode empty input returns 0");
+    failures += check(fvDecode(ctx, &imEnd, 1, 1, NULL, 0) == 0, "fvDecode empty result returns 0");
 
     /* --- fvForward loop vs fvPrefill produce the same final logits --- */
     float* logitsFwd = (float*)malloc((size_t)vocab * sizeof(float));
@@ -251,8 +260,9 @@ int main(int argc, char** argv) {
     }
 
     /* --- decode the answer --- */
-    /* ABI convention: missing/short buffer returns the NEGATIVE required
-     * size (including NUL); success returns the byte count without NUL. */
+    /* ABI convention: empty result returns 0; a non-empty result with a
+     * missing/short buffer returns the NEGATIVE required size -(bytes + 1)
+     * (<= -2, never the -1 error code); success returns bytes without NUL. */
     int decNeed = fvDecode(ctx, out1, n1, 1, NULL, 0);
     if (decNeed < 0) decNeed = -decNeed;
     if (decNeed > 0) {

@@ -3,8 +3,8 @@
 # Created: 2026-12-27
 #
 # CI keeps the training-side self-tests and the inference engine build/test/
-# benchmark green on Linux and Windows without shipping large weights: the
-# engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
+# benchmark green on Linux, Windows and macOS without shipping large weights:
+# the engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
 name: CI
 
 on:
@@ -119,3 +119,33 @@ jobs:
           name: bench-result-${{ runner.os }}
           path: bench-result-${{ runner.os }}.json
           if-no-files-found: ignore
+
+  engine-macos:
+    # Lightweight macOS job: proves the CMake x86_64 detection and scalar
+    # fallback (Apple Silicon / universal binaries) build and pass the kernel
+    # and host ABI self-tests without running the perf benchmark.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install numpy for the tiny GGUF fixture
+        run: python -m pip install numpy
+      - name: Configure and build engine (macOS)
+        run: |
+          cmake -S Fimbulvetr -B Fimbulvetr/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Fimbulvetr/build -j
+      - name: Kernel self-test (AVX2 on x86_64, scalar on arm64)
+        run: |
+          ./Fimbulvetr/build/fimbulvetr --selftest
+          FIMBULVETR_NO_AVX2=1 ./Fimbulvetr/build/fimbulvetr --selftest
+      - name: Generate tiny GGUF fixtures
+        run: |
+          python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0
+          python FrostModel/makeTestGguf.py --arch fimbulvetr --quant f32 --out bench-fixtures/parity-fimbulvetr.gguf
+      - name: Host C ABI self-test (scalar / fp16 KV)
+        run: |
+          ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4
+          ./Fimbulvetr/build/host_selftest bench-fixtures/parity-fimbulvetr.gguf 4
+          FIMBULVETR_KV_FP16=1 ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4

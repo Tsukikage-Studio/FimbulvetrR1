@@ -9,6 +9,7 @@
 
 #include <cstdarg>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <new>
@@ -33,6 +34,20 @@ void writeError(char* buf, int cap, const char* fmt, ...) {
     vsnprintf(buf, (size_t)cap, fmt, ap);
     va_end(ap);
     buf[cap - 1] = '\0';
+}
+
+// Shared buffer convention for fvDecode / fvRawToken: empty results return 0
+// (writing just the NUL when a buffer is supplied); a non-empty result with a
+// missing/short buffer returns -(len + 1) <= -2, so -1 stays exclusively the
+// error code.
+int writeStringResult(const std::string& s, char* outBuf, int outCap) {
+    const int len = (int)s.size();
+    if (len > 0 && (!outBuf || outCap < len + 1)) return -(len + 1);
+    if (outBuf && outCap > 0) {
+        if (len > 0) std::memcpy(outBuf, s.data(), (size_t)len);
+        outBuf[len] = '\0';
+    }
+    return len;
 }
 
 } // namespace
@@ -87,23 +102,32 @@ int fvKvWindow(const FvContext* ctx) { return ctx ? ctx->model.kvWindow() : 0; }
 
 int fvModelInfo(const FvContext* ctx, FvModelInfo* out) {
     if (!ctx || !out) return -1;
+    const int cap = out->structSize;
+    // v1 layout is structSize + 15 metadata fields; reject smaller buffers.
+    if (cap < (int)(sizeof(int) * 16)) return -1;
     try {
         const ModelConfig& c = ctx->model.cfg();
-        out->arch = (int)c.arch;
-        out->vocabSize = c.nVocab;
-        out->layerCount = c.nLayer;
-        out->embeddingLength = c.nEmbd;
-        out->headCount = c.nHead;
-        out->headCountKv = c.nHeadKv;
-        out->headDim = c.headDim;
-        out->feedForwardLength = c.nFfn;
-        out->expertCount = c.nExpert;
-        out->expertUsedCount = c.nExpertUsed;
-        out->contextLength = c.nCtx;
-        out->tieWordEmbeddings = c.tieWordEmbeddings ? 1 : 0;
-        out->kvFp16 = c.kvFp16 ? 1 : 0;
-        out->kvWindow = c.kvWindow;
-        out->weightsMapped = ctx->model.weightsMapped() ? 1 : 0;
+        // Write field by field so a struct from an older header stays safe;
+        // fields appended in future headers are skipped when cap is smaller.
+        auto put = [&](int offset, int value) {
+            if (offset >= 0 && offset + (int)sizeof(int) <= cap)
+                std::memcpy(reinterpret_cast<char*>(out) + offset, &value, sizeof(int));
+        };
+        put((int)offsetof(FvModelInfo, arch), (int)c.arch);
+        put((int)offsetof(FvModelInfo, vocabSize), c.nVocab);
+        put((int)offsetof(FvModelInfo, layerCount), c.nLayer);
+        put((int)offsetof(FvModelInfo, embeddingLength), c.nEmbd);
+        put((int)offsetof(FvModelInfo, headCount), c.nHead);
+        put((int)offsetof(FvModelInfo, headCountKv), c.nHeadKv);
+        put((int)offsetof(FvModelInfo, headDim), c.headDim);
+        put((int)offsetof(FvModelInfo, feedForwardLength), c.nFfn);
+        put((int)offsetof(FvModelInfo, expertCount), c.nExpert);
+        put((int)offsetof(FvModelInfo, expertUsedCount), c.nExpertUsed);
+        put((int)offsetof(FvModelInfo, contextLength), c.nCtx);
+        put((int)offsetof(FvModelInfo, tieWordEmbeddings), c.tieWordEmbeddings ? 1 : 0);
+        put((int)offsetof(FvModelInfo, kvFp16), c.kvFp16 ? 1 : 0);
+        put((int)offsetof(FvModelInfo, kvWindow), c.kvWindow);
+        put((int)offsetof(FvModelInfo, weightsMapped), ctx->model.weightsMapped() ? 1 : 0);
         return 0;
     } catch (...) {
         return -1;
@@ -125,14 +149,12 @@ int fvEncode(const FvContext* ctx, const char* text, int parseSpecial, int* outI
 }
 
 int fvDecode(const FvContext* ctx, const int* ids, int nIds, int skipSpecial, char* outBuf, int outCap) {
-    if (!ctx || !ids || nIds < 0) return -1;
+    if (!ctx || nIds < 0 || (nIds > 0 && !ids)) return -1;
     try {
-        std::vector<int> v(ids, ids + nIds);
-        std::string s = ctx->model.tok().decode(v, skipSpecial != 0);
-        int need = (int)s.size() + 1;
-        if (!outBuf || outCap < need) return -need;
-        std::memcpy(outBuf, s.c_str(), (size_t)need);
-        return (int)s.size();
+        std::vector<int> v;
+        if (nIds > 0) v.assign(ids, ids + nIds);
+        const std::string s = ctx->model.tok().decode(v, skipSpecial != 0);
+        return writeStringResult(s, outBuf, outCap);
     } catch (...) {
         return -1;
     }
@@ -159,11 +181,7 @@ int fvIsSpecialId(const FvContext* ctx, int id) {
 int fvRawToken(const FvContext* ctx, int id, char* outBuf, int outCap) {
     if (!ctx || id < 0) return -1;
     try {
-        const std::string& s = ctx->model.tok().rawToken(id);
-        int need = (int)s.size() + 1;
-        if (!outBuf || outCap < need) return -need;
-        std::memcpy(outBuf, s.c_str(), (size_t)need);
-        return (int)s.size();
+        return writeStringResult(ctx->model.tok().rawToken(id), outBuf, outCap);
     } catch (...) {
         return -1;
     }

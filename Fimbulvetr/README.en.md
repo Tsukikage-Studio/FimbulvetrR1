@@ -29,7 +29,7 @@ An in-house local CPU inference engine for the FrostMol LLM (pure C++20, zero th
 
 ## Build
 
-Linux / macOS (bash / zsh; g++/clang++ on Linux, Xcode Command Line Tools on macOS; AVX2 on x86_64, scalar fallback on non-x86 hosts such as Apple Silicon):
+Linux / macOS (bash / zsh; g++/clang++ on Linux, Xcode Command Line Tools on macOS; AVX2 on x86_64, scalar-only on 32-bit x86, non-x86 hosts such as Apple Silicon, and macOS universal binaries):
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -61,9 +61,15 @@ python3 bench/bench.py --exe build/fimbulvetr --model ../bench-fixtures/tiny-q8_
 ```
 
 ```bat
-REM Windows CMD (same paths work in PowerShell; use the venv interpreter if bare python is the Store stub)
+REM Windows CMD (use the venv interpreter if bare python is the Store stub)
 ..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
 ..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
+```
+
+```powershell
+# Windows PowerShell (PS 5.1 has no &&, run line by line; use the venv interpreter if bare python is the Store stub)
+& ..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
+& ..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
 ```
 
 > On Windows, a bare `python` on PATH may resolve to the Microsoft Store alias stub (no output, exit code 49); use the project venv interpreter `..\FrostModel\.venv\Scripts\python.exe` (or `py -3.9`) explicitly. On Linux/macOS use `python3` or the project venv `../FrostModel/.venv/bin/python`. Full four-step self-verification commands (Linux/macOS, Windows CMD, Windows PowerShell) are in [`docs/推理架构定稿.en.md`](docs/推理架构定稿.en.md) §7.
@@ -71,7 +77,7 @@ REM Windows CMD (same paths work in PowerShell; use the venv interpreter if bare
 - Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
 - Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%
 - Refresh baseline: add `--save-baseline bench/baseline.json`
-- CI (`.github/workflows/ci.yml`): Ubuntu + Windows builds, `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
+- CI (`.github/workflows/ci.yml`): full Ubuntu + Windows builds and tests, plus a lightweight macOS scalar job (`--selftest` + `host_selftest`, covering the scalar fallback for Apple Silicon / universal binaries); the full jobs run `--selftest` (AVX2 / forced scalar), `host_selftest` (Q8_0 / Q4_K / Fimbulvetr / fp16 KV), numerical parity (`bench/parity.py`: QK-Norm / fimbulvetr MLA+MoE / sliding window / fp16 KV), tiny benchmark thresholds (≥30 tok/s, AVX2 ≥1.15×), and benchmark JSON artifact upload
 
 ## Usage (CLI)
 
@@ -154,9 +160,9 @@ Batch and prefix-reuse entry points (same ABI):
 - `int fvSetPrefix(ctx, ids, n)`: runs a fixed prefix (system prompt / persona) once and snapshots its KV rows + logits; every following `fvReset(ctx)` rewinds to the prefix instead of clearing, so new sessions only prefill the suffix (`fvPrefixLength` queries it; `n == 0` clears it).
 - `int fvPast(ctx)` / `const float* fvLogits(ctx)`: current cache position and most recent logits.
 - `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`: MoE per-expert routed-token counters (all zeros for dense models).
-- `int fvModelInfo(ctx, &info)`: one-shot read-only metadata snapshot (arch / vocab and shapes / expert width / context / tied embeddings / kvFp16 / kvWindow / `weightsMapped`); the CLI `[load]` log and context-limit checks read from it.
-- `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`: vocabulary queries (token string -> id, special-token check, raw vocabulary string).
-- `int fvKernelSelfTest(&simd, &maxErr)`: SIMD vs scalar kernel self-test (no model needed; `--selftest` calls it).
+- `int fvModelInfo(ctx, &info)`: one-shot read-only metadata snapshot (the caller MUST set `info.structSize = sizeof(info)`; the library writes only fields that fit inside `structSize`, so newer fields stay safe for older hosts); the CLI `[load]` log and context-limit checks read from it.
+- `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`: vocabulary queries (token string -> id, special-token check, raw vocabulary string; `fvRawToken` follows the `fvDecode` convention: empty result returns 0, non-empty with a short buffer returns the negative required size).
+- `int fvKernelSelfTest(&simd, &maxErr)`: SIMD vs scalar kernel self-test (no model needed; `--selftest` calls it; tolerance `maxAbsDiff < 2e-3`, always 0 on scalar-only hosts).
 - Environment switches: `FIMBULVETR_KV_FP16=1` enables fp16 KV cache (roughly halves cache traffic); `FIMBULVETR_KV_WINDOW=N` enables sliding-window attention over the last N tokens (ring buffer); `fvKvFp16` / `fvKvWindow` report the active settings.
 
 ## Correctness Notes

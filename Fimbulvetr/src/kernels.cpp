@@ -25,19 +25,21 @@ namespace kernels {
 namespace {
 
 #if FIMBULVETR_X86 && !defined(_MSC_VER)
-// GCC/Clang x86 (Linux, macOS, BSD) read CPUID via inline asm so no
-// GCC-only <cpuid.h> header is needed.
+// GCC/Clang x86_64 read CPUID via inline asm. x86_64 has no PIC ebx
+// constraint (RIP-relative addressing), so the "=b" output is safe here;
+// 32-bit x86 builds are scalar-only (FIMBULVETR_X86 == 0).
 void cpuidAsm(uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
     __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
 }
 #endif
 
 bool detectAvx2() {
-    // FIMBULVETR_NO_AVX2 is the A/B switch to compare scalar and AVX2 paths.
-    if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false;
 #if !FIMBULVETR_X86
     return false;
-#elif defined(_MSC_VER)
+#else
+    // FIMBULVETR_NO_AVX2 is the A/B switch to compare scalar and AVX2 paths.
+    if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false;
+#if defined(_MSC_VER)
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
     if (regs[0] < 7) return false;
@@ -67,6 +69,7 @@ bool detectAvx2() {
     if (((((uint64_t)xhi << 32) | xlo) & 0x6) != 0x6) return false;
     cpuidAsm(7, 0, eax, ebx, ecx, edx);
     return (ebx & (1u << 5)) != 0;
+#endif
 #endif
 }
 

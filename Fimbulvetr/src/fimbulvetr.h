@@ -41,8 +41,13 @@ int fvKvFp16(const FvContext* ctx);
 int fvKvWindow(const FvContext* ctx);
 
 /* Read-only model metadata snapshot (architecture, tensor shapes, KV options).
- * Returns 0 on success, -1 on error. */
+ * The caller MUST set out->structSize = sizeof(FvModelInfo) before calling
+ * fvModelInfo(); the library only writes fields that fit inside structSize, so
+ * a newer library stays compatible with an older host layout. Returns 0 on
+ * success, -1 when ctx/out is null or structSize is below the v1 layout size
+ * (structSize + 15 fields). */
 typedef struct FvModelInfo {
+    int structSize; /* caller-provided: sizeof(FvModelInfo) */
     int arch; /* 0 = frostmol, 1 = fimbulvetr */
     int vocabSize;
     int layerCount;
@@ -68,8 +73,10 @@ int fvModelInfo(const FvContext* ctx, FvModelInfo* out);
 int fvEncode(const FvContext* ctx, const char* text, int parseSpecial, int* outIds, int maxIds);
 
 /* Decode token ids to UTF-8 (skipSpecial != 0 omits special tokens). Returns
- * the byte count written without the trailing NUL; when outBuf is null or
- * outCap is too small returns the negative required size (including NUL). */
+ * the byte count written without the trailing NUL (0 for an empty result,
+ * including nIds == 0); when the result is non-empty and outBuf is null /
+ * outCap is too small, returns the negative required size -(bytes + 1)
+ * (always <= -2, so it is never confused with the -1 error return). */
 int fvDecode(const FvContext* ctx, const int* ids, int nIds, int skipSpecial, char* outBuf, int outCap);
 
 /* Look up a token string (e.g. "<|im_end|>") in the vocabulary. Returns its
@@ -80,8 +87,9 @@ int fvTokenId(const FvContext* ctx, const char* token);
 int fvIsSpecialId(const FvContext* ctx, int id);
 
 /* Raw vocabulary string of a token id (not byte-mapped, no special filter).
- * Same buffer convention as fvDecode: returns bytes written without NUL, or
- * the negative required size (including NUL) when outBuf is null / too small;
+ * Same buffer convention as fvDecode: returns bytes written without NUL
+ * (0 for an empty token string); when non-empty and outBuf is null / outCap
+ * is too small returns the negative required size -(bytes + 1) (<= -2);
  * -1 on error. */
 int fvRawToken(const FvContext* ctx, int id, char* outBuf, int outCap);
 
@@ -122,9 +130,11 @@ int fvExpertLoads(const FvContext* ctx, uint64_t* out, int cap);
 void fvClearExpertStats(FvContext* ctx);
 
 /* Compare the SIMD kernels against the scalar reference on synthetic inputs
- * (no model needed). Returns 0 when the max abs diff is within tolerance, 1
- * on mismatch. When non-null, outSimdAvx2 receives 1 if AVX2 is active and
- * outMaxAbsDiff receives the largest observed abs difference. */
+ * (no model needed): F32 / F16 / Q8_0 / Q4_0 rows and one 256-value Q4_K
+ * super-block. Returns 0 when the max abs diff is below 2e-3, 1 on mismatch.
+ * When non-null, outSimdAvx2 receives 1 if AVX2 is active and outMaxAbsDiff
+ * receives the largest observed abs difference (always 0 on scalar-only
+ * builds, where the kernels are compared against themselves). */
 int fvKernelSelfTest(int* outSimdAvx2, double* outMaxAbsDiff);
 
 #ifdef __cplusplus

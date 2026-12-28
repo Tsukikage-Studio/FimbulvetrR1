@@ -9,7 +9,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FIMBULVETR_W4 "MSVC /W4 warning level" ON)
 option(FIMBULVETR_ASAN "AddressSanitizer (MSVC, Debug config only)" OFF)
 
-# x86 detection for the AVX2 translation unit (scalar-only on ARM hosts).
+# x86_64 detection for the AVX2 translation unit (32-bit x86 and non-x86
+# hosts build scalar-only).
 # Single source of truth: FIMBULVETR_X86 is injected as a compile definition
 # into fimbulvetr_core and kernels.h only falls back to compiler predefines
 # when built outside CMake, so flags and preprocessor guard never disagree.
@@ -25,7 +26,7 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
     endif()
 endif()
 string(TOLOWER "${_fv_arch}" _fv_arch)
-if(_fv_arch MATCHES "^(x86_64|amd64|x86|i[3-6]86)$")
+if(_fv_arch MATCHES "^(x86_64|amd64)$")
     set(FIMBULVETR_X86 ON)
 endif()
 
@@ -74,7 +75,7 @@ if(MSVC)
     target_compile_options(fimbulvetr_core PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(fimbulvetr PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(host_selftest PRIVATE $<$<CONFIG:Release>:/O2>)
-    # AVX2 kernels are an x86-only TU; ARM hosts (e.g. Apple Silicon) build scalar-only.
+    # AVX2 kernels are an x86_64-only TU; ARM / 32-bit x86 hosts build scalar-only.
     if(FIMBULVETR_X86)
         set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     endif()
