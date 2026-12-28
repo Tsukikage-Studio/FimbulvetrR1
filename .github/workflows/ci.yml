@@ -111,10 +111,14 @@ jobs:
       - name: Performance benchmark
         shell: bash
         run: |
+          # Single-threaded on purpose: private-repo runners only provide 2
+          # vCPUs, and the spin-wait thread pool collapses when --threads
+          # oversubscribes them (decode ~7 tok/s, AVX2/scalar ~1.0x). One
+          # thread measures pure kernel throughput consistently on any runner.
           python Fimbulvetr/bench/bench.py \
             --exe Fimbulvetr/${{ matrix.exe }} \
             --model bench-fixtures/tiny-q8_0.gguf \
-            --max-tokens 256 --runs 3 --scalar-runs 2 --threads 4 \
+            --max-tokens 256 --runs 3 --scalar-runs 2 --threads 1 \
             --min-decode-tok-s 30 --min-avx2-speedup 1.15 \
             --out bench-result-${{ runner.os }}.json
       - name: Upload benchmark result
