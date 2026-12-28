@@ -126,6 +126,10 @@ jobs:
           if-no-files-found: ignore
 
   engine-macos:
+    # The fork mirror (frost-zjy/FimbulvetrR1) runs this workflow on every push
+    # to main in addition to the upstream PR run; skip the macOS job there to
+    # avoid duplicate work and hosted macOS runner acquisition failures.
+    if: github.repository != 'frost-zjy/FimbulvetrR1'
     # Lightweight macOS job on the x86_64 runner (macos-latest is arm64 and
     # frequently capacity-queued / cancelled by GitHub): exercises the CMake
     # x86_64 path with Apple Clang (cpuid/xgetbv inline asm), AVX2 kernels and
