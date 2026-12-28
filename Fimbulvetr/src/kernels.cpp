@@ -11,19 +11,32 @@
 
 #include "quant.h"
 
+#if FIMBULVETR_X86
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <immintrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
+#else
 #include <immintrin.h>
+#endif
 #endif
 
 namespace kernels {
 
 namespace {
 
+#if FIMBULVETR_X86 && !defined(_MSC_VER)
+// GCC/Clang x86_64 read CPUID via inline asm. x86_64 has no PIC ebx
+// constraint (RIP-relative addressing), so the "=b" output is safe here;
+// 32-bit x86 builds are scalar-only (FIMBULVETR_X86 == 0).
+void cpuidAsm(uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
+}
+#endif
+
 bool detectAvx2() {
+#if !FIMBULVETR_X86
+    return false;
+#else
     // FIMBULVETR_NO_AVX2 is the A/B switch to compare scalar and AVX2 paths.
     if (std::getenv("FIMBULVETR_NO_AVX2") != nullptr) return false;
 #if defined(_MSC_VER)
@@ -39,9 +52,11 @@ bool detectAvx2() {
     if ((_xgetbv(0) & 0x6) != 0x6) return false; // OS saves XMM/YMM state
     __cpuidex(regs, 7, 0);
     return (regs[1] & (1 << 5)) != 0; // AVX2
-#elif defined(__x86_64__) || defined(__i386__)
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    __cpuid_count(1, 0, eax, ebx, ecx, edx);
+#else
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+    cpuidAsm(0, 0, eax, ebx, ecx, edx);
+    if (eax < 7) return false;
+    cpuidAsm(1, 0, eax, ebx, ecx, edx);
     const bool osxsave = (ecx & (1u << 27)) != 0;
     const bool avx = (ecx & (1u << 28)) != 0;
     const bool fma = (ecx & (1u << 12)) != 0;
@@ -52,10 +67,9 @@ bool detectAvx2() {
     unsigned int xlo = 0, xhi = 0;
     __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
     if (((((uint64_t)xhi << 32) | xlo) & 0x6) != 0x6) return false;
-    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    cpuidAsm(7, 0, eax, ebx, ecx, edx);
     return (ebx & (1u << 5)) != 0;
-#else
-    return false;
+#endif
 #endif
 }
 
@@ -67,42 +81,56 @@ bool avx2Enabled() {
 }
 
 float dotF32(const uint8_t* row, const float* x, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return dotF32Avx2(row, x, n);
+#endif
     return ggmlDotRowScalar(0, row, x, n);
 }
 
 float dotF16(const uint8_t* row, const float* x, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return dotF16Avx2(row, x, n);
+#endif
     return ggmlDotRowScalar(1, row, x, n);
 }
 
 float dotQ8_0(const uint8_t* row, const float* x, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return dotQ8_0Avx2(row, x, n);
+#endif
     return ggmlDotRowScalar(8, row, x, n);
 }
 
 float dotQ4_0(const uint8_t* row, const float* x, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return dotQ4_0Avx2(row, x, n);
+#endif
     return ggmlDotRowScalar(2, row, x, n);
 }
 
 float dotQ4_K(const uint8_t* row, const float* x, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return dotQ4_KAvx2(row, x, n);
+#endif
     return ggmlDotRowScalar(12, row, x, n);
 }
 
 float vecDotF32(const float* a, const float* b, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) return vecDotF32Avx2(a, b, n);
+#endif
     float s = 0.f;
     for (int i = 0; i < n; i++) s += a[i] * b[i];
     return s;
 }
 
 void vecScaleAdd(float* y, const float* x, float w, int n) {
+#if FIMBULVETR_X86
     if (avx2Enabled()) {
         vecScaleAddAvx2(y, x, w, n);
         return;
     }
+#endif
     for (int i = 0; i < n; i++) y[i] += w * x[i];
 }
 

@@ -3,8 +3,8 @@
 # Created: 2026-12-27
 #
 # CI keeps the training-side self-tests and the inference engine build/test/
-# benchmark green on Linux and Windows without shipping large weights: the
-# engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
+# benchmark green on Linux, Windows and macOS without shipping large weights:
+# the engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
 name: CI
 
 on:
@@ -68,6 +68,11 @@ jobs:
         run: |
           cmake -S Fimbulvetr -B Fimbulvetr/build -DCMAKE_BUILD_TYPE=Release
           cmake --build Fimbulvetr/build -j
+      - name: Scalar-only compile check (FIMBULVETR_X86=0, non-x86 guard)
+        if: runner.os == 'Linux'
+        run: |
+          g++ -std=c++20 -O2 -DFIMBULVETR_X86=0 -IFimbulvetr/src -c Fimbulvetr/src/kernels.cpp -o kernels_scalar.o
+          g++ -std=c++20 -O2 -DFIMBULVETR_X86=0 -IFimbulvetr/src -c Fimbulvetr/src/kernelsAvx2.cpp -o kernelsAvx2_scalar.o
       - name: Configure and build engine (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -106,10 +111,14 @@ jobs:
       - name: Performance benchmark
         shell: bash
         run: |
+          # Single-threaded on purpose: private-repo runners only provide 2
+          # vCPUs, and the spin-wait thread pool collapses when --threads
+          # oversubscribes them (decode ~7 tok/s, AVX2/scalar ~1.0x). One
+          # thread measures pure kernel throughput consistently on any runner.
           python Fimbulvetr/bench/bench.py \
             --exe Fimbulvetr/${{ matrix.exe }} \
             --model bench-fixtures/tiny-q8_0.gguf \
-            --max-tokens 256 --runs 3 --scalar-runs 2 --threads 4 \
+            --max-tokens 256 --runs 3 --scalar-runs 2 --threads 1 \
             --min-decode-tok-s 30 --min-avx2-speedup 1.15 \
             --out bench-result-${{ runner.os }}.json
       - name: Upload benchmark result
@@ -119,3 +128,34 @@ jobs:
           name: bench-result-${{ runner.os }}
           path: bench-result-${{ runner.os }}.json
           if-no-files-found: ignore
+
+  engine-macos:
+    # Lightweight macOS job on the x86_64 runner (macos-latest is arm64 and
+    # frequently capacity-queued / cancelled by GitHub): exercises the CMake
+    # x86_64 path with Apple Clang (cpuid/xgetbv inline asm), AVX2 kernels and
+    # forced-scalar runtime self-tests without running the perf benchmark.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install numpy for the tiny GGUF fixture
+        run: python -m pip install numpy
+      - name: Configure and build engine (macOS)
+        run: |
+          cmake -S Fimbulvetr -B Fimbulvetr/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build Fimbulvetr/build -j
+      - name: Kernel self-test (AVX2 on x86_64, forced scalar)
+        run: |
+          ./Fimbulvetr/build/fimbulvetr --selftest
+          FIMBULVETR_NO_AVX2=1 ./Fimbulvetr/build/fimbulvetr --selftest
+      - name: Generate tiny GGUF fixtures
+        run: |
+          python FrostModel/makeTestGguf.py --out bench-fixtures/tiny-q8_0.gguf --quant q8_0
+          python FrostModel/makeTestGguf.py --arch fimbulvetr --quant f32 --out bench-fixtures/parity-fimbulvetr.gguf
+      - name: Host C ABI self-test (AVX2 / fp16 KV)
+        run: |
+          ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4
+          ./Fimbulvetr/build/host_selftest bench-fixtures/parity-fimbulvetr.gguf 4
+          FIMBULVETR_KV_FP16=1 ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4

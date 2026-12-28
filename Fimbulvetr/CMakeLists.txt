@@ -9,6 +9,27 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(FIMBULVETR_W4 "MSVC /W4 warning level" ON)
 option(FIMBULVETR_ASAN "AddressSanitizer (MSVC, Debug config only)" OFF)
 
+# x86_64 detection for the AVX2 translation unit (32-bit x86 and non-x86
+# hosts build scalar-only).
+# Single source of truth: FIMBULVETR_X86 is injected as a compile definition
+# into fimbulvetr_core and kernels.h only falls back to compiler predefines
+# when built outside CMake, so flags and preprocessor guard never disagree.
+set(FIMBULVETR_X86 OFF)
+set(_fv_arch "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _fv_osx_arch_count)
+    if(_fv_osx_arch_count EQUAL 1)
+        set(_fv_arch "${CMAKE_OSX_ARCHITECTURES}")
+    else()
+        # Universal binary: one flag set must serve every slice, stay scalar.
+        set(_fv_arch "")
+    endif()
+endif()
+string(TOLOWER "${_fv_arch}" _fv_arch)
+if(_fv_arch MATCHES "^(x86_64|amd64)$")
+    set(FIMBULVETR_X86 ON)
+endif()
+
 if(MSVC)
     add_compile_options(/utf-8)
     # A/B 开关按设计使用 getenv（只读、启动期/每请求读取），/W4 下 C4996 属噪音
@@ -36,6 +57,11 @@ target_include_directories(fimbulvetr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/sr
 # ThreadPool uses std::thread; Linux needs -pthread through Threads::Threads.
 find_package(Threads REQUIRED)
 target_link_libraries(fimbulvetr_core PUBLIC Threads::Threads)
+if(FIMBULVETR_X86)
+    target_compile_definitions(fimbulvetr_core PUBLIC FIMBULVETR_X86=1)
+else()
+    target_compile_definitions(fimbulvetr_core PUBLIC FIMBULVETR_X86=0)
+endif()
 
 # CLI 只是 fimbulvetr_core 的一个调用方；后续 UE 插件 FimbulvetrRuntime 同样直接链 fimbulvetr_core
 add_executable(fimbulvetr src/main.cpp)
@@ -49,8 +75,12 @@ if(MSVC)
     target_compile_options(fimbulvetr_core PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(fimbulvetr PRIVATE $<$<CONFIG:Release>:/O2>)
     target_compile_options(host_selftest PRIVATE $<$<CONFIG:Release>:/O2>)
-    # AVX2 内核单独编译单元；运行期检测不通过时不会调用
-    set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    # AVX2 kernels are an x86_64-only TU; ARM / 32-bit x86 hosts build scalar-only.
+    if(FIMBULVETR_X86)
+        set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    endif()
 else()
-    set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    if(FIMBULVETR_X86)
+        set_source_files_properties(src/kernelsAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+    endif()
 endif()

@@ -29,12 +29,21 @@
 
 ## 构建
 
+Linux / macOS（bash / zsh；Linux 需 g++/clang++，macOS 需 Xcode Command Line Tools；x86_64 启用 AVX2，32 位 x86、Apple Silicon 等非 x86_64 主机及 macOS 通用二进制自动走标量内核）：
+
 ```bash
-cmake -G "Visual Studio 17 2022" -A x64 -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Windows（VS 2022 x64；CMD 与 PowerShell 命令相同）：
+
+```bat
+cmake -G "Visual Studio 17 2022" -A x64 -S . -B build
 cmake --build build --config Release
 ```
 
-产物：`build/Release/fimbulvetr.exe`（CLI）与 `build/Release/fimbulvetr_core.lib`（静态库）。
+产物：Linux/macOS 为 `build/fimbulvetr`、`build/host_selftest`、`build/libfimbulvetr_core.a`；Windows 为 `build\Release\fimbulvetr.exe`、`build\Release\host_selftest.exe`、`build\Release\fimbulvetr_core.lib`。
 
 引擎逻辑全部收在 `fimbulvetr_core`，对外稳定边界是纯 C ABI 头 `src/fimbulvetr.h`；CLI 只是它的一个调用方。AVX2 内核单独编译单元（`/arch:AVX2`），运行期用 CPUID + XGETBV 检测，不支持时自动退回标量实现；环境变量 `FIMBULVETR_NO_AVX2=1` 可强制标量做 A/B。
 
@@ -45,15 +54,30 @@ cmake --build build --config Release
 `FrostModel/makeTestGguf.py` 生成确定性 tiny GGUF（12 层 / d=512 / FFN 1536 / ctx 320 / 字节级词表，约 38MB Q8_0），无需真实权重即可覆盖加载、全量化内核与前向；`bench/bench.py` 解析 CLI 的 `[load]` / `[gen]` 计时行输出 JSON 并做回归判定：
 
 ```bash
-python ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
-python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+# Linux / macOS（bash / zsh；需 numpy，缺则 python3 -m pip install numpy）
+python3 ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+python3 bench/bench.py --exe build/fimbulvetr --model ../bench-fixtures/tiny-q8_0.gguf \
     --max-tokens 256 --threads 4 --baseline bench/baseline.json
 ```
+
+```bat
+REM Windows CMD（裸 python 若是 Store 空壳请用下面 venv 解释器）
+..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
+..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
+```
+
+```powershell
+# Windows PowerShell（PS 5.1 不支持 &&，逐行执行；裸 python 若是 Store 空壳请用 venv 解释器）
+& ..\FrostModel\.venv\Scripts\python.exe ..\FrostModel\makeTestGguf.py --out ..\bench-fixtures\tiny-q8_0.gguf --quant q8_0
+& ..\FrostModel\.venv\Scripts\python.exe bench\bench.py --exe build\Release\fimbulvetr.exe --model ..\bench-fixtures\tiny-q8_0.gguf --max-tokens 256 --threads 4 --baseline bench\baseline.json
+```
+
+> Windows 上 PATH 里的裸 `python` 可能落在 Microsoft Store 别名空壳（运行无输出，退出码 49）；请显式用项目 venv 的 `..\FrostModel\.venv\Scripts\python.exe`（或 `py -3.9`）。Linux/macOS 用 `python3` 或项目 venv 的 `../FrostModel/.venv/bin/python`。完整四步自验（Linux/macOS、Windows CMD、Windows PowerShell 三种写法）见 [`docs/推理架构定稿.md`](docs/推理架构定稿.md) §7。
 
 - 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
 - 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%
 - 更新基线：加 `--save-baseline bench/baseline.json`
-- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 构建、`--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K / Fimbulvetr / fp16 KV）、数值对拍（`bench/parity.py`：QK-Norm / fimbulvetr MLA+MoE / 滑窗 / fp16 KV）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
+- CI（`.github/workflows/ci.yml`）：Ubuntu + Windows 全量构建与测试，另加 macOS 轻量档（`macos-15-intel`：Apple Clang x86_64 构建 + `--selftest` + `host_selftest`）与 Ubuntu 上的 `FIMBULVETR_X86=0` 纯标量编译检查（覆盖非 x86 预编译分支）；全量档含 `--selftest`（AVX2 / 强制标量）、`host_selftest`（Q8_0 / Q4_K / Fimbulvetr / fp16 KV）、数值对拍（`bench/parity.py`：QK-Norm / fimbulvetr MLA+MoE / 滑窗 / fp16 KV）、tiny 基准阈值（≥30 tok/s、AVX2 ≥1.15×），并上传基准 JSON artifact
 
 ## 用法（CLI）
 
@@ -136,6 +160,9 @@ int main(void) {
 - `int fvSetPrefix(ctx, ids, n)`：把 system/persona 等固定前缀跑一次并快照 KV 与 logits；之后每次 `fvReset(ctx)` 回卷到前缀而非清空，新会话只需 prefill 后缀（`fvPrefixLength` 查询前缀长度，`n == 0` 清除前缀）。
 - `int fvPast(ctx)` / `const float* fvLogits(ctx)`：当前缓存位置与最近 logits。
 - `int fvExpertLoads(ctx, out, cap)` / `int fvExpertCount(ctx)` / `fvClearExpertStats(ctx)`：MoE 逐专家路由计数统计（稠密模型返回全 0）。
+- `int fvModelInfo(ctx, &info)`：一次性读取模型元数据快照（调用前须设 `info.structSize = sizeof(info)`；库按 `structSize` 截断写入，后续新增字段对旧宿主安全）；CLI 的 `[load]` 日志与上下文上限检查即来自它。
+- `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`：词表查询（token 串→id、是否特殊 token、原始词表串；`fvRawToken` 缓冲约定同 `fvDecode`：空结果返回 0，非空且缓冲不足返回负的所需大小）。
+- `int fvKernelSelfTest(&simd, &maxErr)`：SIMD vs 标量内核自检（无需模型，`--selftest` 经此调用；容差 `maxAbsDiff < 2e-3`，纯标量主机 `maxErr` 恒为 0）。
 - 环境变量：`FIMBULVETR_KV_FP16=1` 启用 fp16 KV cache（约减半缓存读写）；`FIMBULVETR_KV_WINDOW=N` 启用最后 N token 的滑窗注意力（环形缓冲）；`FIMBULVETR_KV_FP16` / `WINDOW` 可通过 `fvKvFp16` / `fvKvWindow` 查询实际生效值。
 
 ## 正确性要点
@@ -182,8 +209,8 @@ int main(void) {
 | `src/parallel.h` | 自旋优先的持久线程池：原子任务队列动态分块，主线程参与 |
 | `src/tokenizer.h/.cpp` | 字节级 BPE：GPT-2 字节映射、预分词、merge 查表、特殊 token、chat_template |
 | `src/model.h/.cpp` | 模型层：按 `general.architecture` 分派 `frostmol`（Embedding / RMSNorm / RoPE / GQA / SwiGLU / lm_head，可选 QK-RMSNorm）与 `fimbulvetr`（MLA + MoE 路由/共享专家/负载统计）；KV cache（fp32/fp16、滑窗环缓、prefix 快照与回卷） |
-| `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、`fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`、专家负载统计，不暴露任何 C++ 类型 |
-| `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、`--ids`/`--dump-logits`、内核自检 |
+| `src/fimbulvetr.h/.cpp` | 稳定 C ABI：`FvContext` 生命周期、编码/解码、`fvModelInfo`、词表查询（`fvTokenId`/`fvIsSpecialId`/`fvRawToken`）、`fvForward`/`fvPrefill`/`fvSetPrefix`/`fvReset`、专家负载统计、`fvKernelSelfTest`，不暴露任何 C++ 类型 |
+| `src/main.cpp` | CLI 参数解析、ChatML 组装、采样器、流式输出、宽字符入参转 UTF-8、`--ids`/`--dump-logits`；只 include `fimbulvetr.h`，全部引擎调用走 C ABI |
 | `bench/bench.py` | 性能回归基准：解析 CLI 计时行，输出 JSON，支持 AVX2/标量 A/B 与基线阈值 |
 | `bench/parity.py` | 数值对拍：纯 numpy 参考前向（frostmol/qkNorm、fimbulvetr MLA+MoE、滑窗、fp16 KV）对比引擎 `--dump-logits` |
 
@@ -194,14 +221,13 @@ int main(void) {
 - Q4_0（62.9MB vs Q8_0 117MB）：解码约 151 tok/s（较 Q8_0 的 137 tok/s 提升，带宽减半所致）
 - Q4_K（62.9MB，与 Q4_0 同尺寸，额外 6-bit scale/min 精度）：同轮 64 token 实测解码约 140–175 tok/s（Q4_0 约 185–200、Q8_0 约 82–93，短序列测量有波动）；每块多一轮 `d·sc·q − dmin·m` FMA，略慢于 Q4_0
 - mmap 加载：117MB Q8_0 加载 0.12–0.14s → 0.02–0.03s（不再整文件拷进堆，页按需缺页带入并由 OS 页缓存共享，收益随权重规模放大）；`FIMBULVETR_NO_MMAP=1` 回退整文件读入做 A/B，`[load]` 日志 `via=mmap|read` 可确认实际路径
-- 工程化：`/W4` 零警告；ASan（Debug）下宿主自验 + 内核自检 + 多轮对话全绿；`host_selftest` 纯 C 宿主覆盖全 ABI（fvCreate/Encode 两段式/Forward 生成环/Decode 两段式/Reset 确定性重放/错误路径/Destroy）
+- 工程化：`/W4` 零警告；ASan（Debug）下宿主自验 + 内核自检 + 多轮对话全绿；`host_selftest` 纯 C 宿主覆盖全 ABI（fvCreate/Encode 两段式/Forward 生成环/Decode 两段式/fvModelInfo/词表查询/fvKernelSelfTest/Reset 确定性重放/错误路径/Destroy）；CLI（`main.cpp`）只 include `fimbulvetr.h`，与宿主走同一 C ABI
 
 ## 限制
 
 - 架构：`frostmol`（稠密 GQA + RoPE + SwiGLU，可选 per-head Q/K RMSNorm）与 `fimbulvetr`（MLA + MoE）均从 GGUF 元数据读取形状；`fimbulvetr` 目前仅用 tiny 夹具与 numpy 参考验证，尚未有自训 MLA 权重，MoE 的 dense vs MoE 训练 A/B 未做。
 - 量化：权重格式支持 F32 / F16 / Q8_0 / Q4_0 / Q4_K；其余 K-quant（Q5_K / Q6_K 等）未实现。`fimbulvetr` 夹具因小维度不满足块对齐只用 F32/F16，引擎本身对两种架构使用同一套量化行内核。
 - prefill 为逐 token body 前向（不做批量 GEMM）；`--chat` 已支持 prefix KV 逐轮增量，`-p` 单轮每次冷启动；无 GPU 后端。
-- `main.cpp` 暂仍直接调内部模型类，尚未改为经 `fimbulvetr.h` 调用（P1 合并处理）。
 
 ## 里程碑
 

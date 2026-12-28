@@ -4,6 +4,20 @@
 
 #include <cstdint>
 
+// AVX2 kernels are compiled only for x86_64 hosts (MSVC x64 or GCC/Clang
+// x86_64); 32-bit x86 and non-x86 targets (e.g. Apple Silicon, ARM64) use the
+// scalar kernels. CMake injects FIMBULVETR_X86 (single source of truth in
+// CMakeLists.txt) so AVX2 compile flags and this guard cannot disagree;
+// outside CMake fall back to compiler predefines.
+#ifndef FIMBULVETR_X86
+#if (defined(_MSC_VER) && defined(_M_X64)) || \
+    (!defined(_MSC_VER) && defined(__x86_64__))
+#define FIMBULVETR_X86 1
+#else
+#define FIMBULVETR_X86 0
+#endif
+#endif
+
 namespace kernels {
 
 // 运行期检测：是否允许调用 kernelsAvx2.cpp 中的 AVX2 内核
