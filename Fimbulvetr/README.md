@@ -45,10 +45,12 @@ cmake --build build --config Release
 `FrostModel/makeTestGguf.py` 生成确定性 tiny GGUF（12 层 / d=512 / FFN 1536 / ctx 320 / 字节级词表，约 38MB Q8_0），无需真实权重即可覆盖加载、全量化内核与前向；`bench/bench.py` 解析 CLI 的 `[load]` / `[gen]` 计时行输出 JSON 并做回归判定：
 
 ```bash
-python ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
-python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+../FrostModel/.venv/Scripts/python.exe ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+../FrostModel/.venv/Scripts/python.exe bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
     --max-tokens 256 --threads 4 --baseline bench/baseline.json
 ```
+
+> Windows 上 PATH 里的裸 `python` 可能落在 Microsoft Store 别名空壳（运行无输出，退出码 49）；请显式用项目 venv 的 `../FrostModel/.venv/Scripts/python.exe`（或 `py -3.9`）。CI runner 里的 `python` 是真实解释器。
 
 - 机器无关检查：`--min-decode-tok-s` 绝对下限；`--min-avx2-speedup` 用 `FIMBULVETR_NO_AVX2=1` 同模型 A/B 比值（纯标量主机自动跳过）
 - 同机回归：`--baseline bench/baseline.json` 按 `tolerancePct` 比较 decode / prefill；参考机（i7-12700KF 4 线程，7 次中位数）decode ≈366 tok/s、prefill ≈400 tok/s、AVX2/标量 ≈1.97×，容差 30%

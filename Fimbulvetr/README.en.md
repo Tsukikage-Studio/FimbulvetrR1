@@ -45,10 +45,12 @@ For architecture conventions, language boundaries, and P0/P1/P2 milestones, see 
 `FrostModel/makeTestGguf.py` generates a deterministic tiny GGUF (12 layers / d=512 / FFN 1536 / ctx 320 / byte-level vocab, ~38MB Q8_0) so loading, every quantization kernel, and the forward pass are covered without real weights; `bench/bench.py` parses the CLI's `[load]` / `[gen]` timing lines, emits JSON, and checks regressions:
 
 ```bash
-python ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
-python bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
+../FrostModel/.venv/Scripts/python.exe ../FrostModel/makeTestGguf.py --out ../bench-fixtures/tiny-q8_0.gguf --quant q8_0
+../FrostModel/.venv/Scripts/python.exe bench/bench.py --exe build/Release/fimbulvetr.exe --model ../bench-fixtures/tiny-q8_0.gguf \
     --max-tokens 256 --threads 4 --baseline bench/baseline.json
 ```
+
+> On Windows, a bare `python` on PATH may resolve to the Microsoft Store alias stub (no output, exit code 49); use the project venv interpreter `../FrostModel/.venv/Scripts/python.exe` (or `py -3.9`) explicitly. The `python` on CI runners is a real interpreter.
 
 - Machine-independent checks: `--min-decode-tok-s` absolute floor; `--min-avx2-speedup` compares the same model with `FIMBULVETR_NO_AVX2=1` (skipped on scalar-only hosts)
 - Same-machine regression: `--baseline bench/baseline.json` compares decode / prefill within `tolerancePct`; reference machine (i7-12700KF 4 threads, median of 7): decode ≈366 tok/s, prefill ≈400 tok/s, AVX2/scalar ≈1.97×, tolerance 30%
