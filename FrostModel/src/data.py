@@ -19,7 +19,9 @@ class BinDataset:
         # then gather the [batchSize, need] token windows with a single fancy
         # index. This replaces the old per-row memmap slicing loop and removes
         # the Python-level row iteration from the hot training path.
-        starts = np.random.randint(0, maxStart + 1, size=batchSize)
+        # int64 dtype is required: after the S1 expansion train.bin exceeds
+        # INT32_MAX tokens, and the default int32 randint raises ValueError.
+        starts = np.random.randint(0, maxStart + 1, size=batchSize, dtype=np.int64)
         idx = starts[:, None] + np.arange(need, dtype=np.int64)[None, :]
         chunks = self.arr[idx].astype(np.int64)
         # Split into inputs and next-token targets. Fancy indexing already
