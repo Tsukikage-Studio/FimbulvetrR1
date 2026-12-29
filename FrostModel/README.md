@@ -50,6 +50,7 @@ Tools/FrostModel/
   trainTokenizer.py 自训 BPE 32k → data/tokenizer/tokenizer.json
   prepareData.py    数据管线（清洗/过滤/去重/文档边界）+ 编码 → data/tokens/train.bin + val.bin + meta.json
   train.py          预训练主循环（续训 / 验证 / best）
+  runExp.py         实验运行器：experiments/<id>/ 隔离目录 + exp.json + train.log + metrics.jsonl
   sft.py            ChatML SFT（alpaca 中文 + 游戏 QA）
   makePref.py       生成 DPO 偏好对（SFT 参考回答 = chosen，SFT 采样 = rejected）
   dpo.py            DPO 对齐训练（冻结参考模型，只训策略）
@@ -57,6 +58,7 @@ Tools/FrostModel/
   exportGguf.py     导出 Fimbulvetr 可加载的 GGUF
   exportHf.py       导出 HF Llama 格式（safetensors，transformers/lm-eval 直接可用，含与自研前向的数值对拍）
   evalModel.py      评测三合一：val.bin 全量困惑度 / 固定 prompt 贪心生成冒烟 / lm-eval 公共 benchmark 包装
+  evalExp.py        两套冻结 val 口径运行器（新 2.0M val + 1.63M frozen 锚点）→ eval.json + eval_log.jsonl
   selfTest.py       轻量自检（预分词正则 + 数据管线 + 模型前向 + DPO 损失 + QK-Norm/300m-deep 预设）
   scripts/setupEnv.ps1  在项目内创建 .venv 并安装 PyTorch cu128
   scripts/setupEnv.bat  同上，cmd.exe 版（纯 ASCII + CRLF）
@@ -122,19 +124,25 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --preset default|300m-deep`（300m-deep = 32 层 / FFN 3072 / QK-RMSNorm；续训时自动校验 checkpoint 配置与 preset 一致）
 - `train.py --resume checkpoints/latest.pt` 断点续训
+- `train.py --override key=value`（可重复；模型键 = `ModelConfig` 字段如 `nLayer`/`qkNorm`/`ropeTheta`，训练键 = `lr`/`seqLen`/`betas` 等；`--configJson path.json` 支持扁平或 `{model,train,overrides}`）——不改代码跑形状/超参实验
+- `train.py --evalWindows 32`（默认：固定 val 前 32 个窗口做训练中验证，确定性可比；`0` 回退旧的随机 `--evalIters`）；`--expId <id>` 追加 `metrics.jsonl`；`--benchSteps N` 只跑 N 步并把吞吐/峰值显存写 `bench.json`
+- `runExp.py --id <id> --note "..." -- --preset default --override lr=8e-4 ...`：输出到 `experiments/<id>/`（`exp.json` / `train.log` / `metrics.jsonl` / checkpoint），不覆盖 `checkpoints/`
 - `exportGguf.py --quant f32|f16|q4_0|q4_k|q8_0`（Q8_0 权重约 115MB，Q4_0 / Q4_K 约 63MB，F16 约 220MB；Q4_0 与引擎 quant.h 反量化公式逐位对拍，Q4_K 为 ggml 超块 256 值/144 字节、file_type 14 = Q4_K_S；`qkNorm=True` 的 checkpoint 会额外写 `attn_q_norm` / `attn_k_norm` 与 `frostmol.attention.qk_norm=1`，`frostmol.version` 按实际参数量自动生成如 `FrostModel-F0.1-301M`）
 - `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100`（输出 `data/pref/{train,val}.jsonl` + `meta.json`）
 - `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4`（`--refCkpt` 可另指参考模型；`--maxSteps` 用于快速冒烟）
 - `exportHf.py --dtype float32|bfloat16`（默认 f32 保评测位精度；对拍阈值 1e-3，超了会退出码 1）
 - `evalModel.py --mode ppl`（canonical）vs `--maxWindows N`（抽样，日志标注 SAMPLED）；`--mode lmeval` 走 HF 目录
+- `evalExp.py --ckpt checkpoints/final.pt [--gen]`：一次跑两套口径——新 val `data/tokens/val.bin`（2.0M，主判定）+ 跨语料锚点 `experiments/frozen_val_912m.bin`（1.63M）；`checkpoints/*` 写 `experiments/baseline/eval_<stem>.json`，`experiments/<id>/*` 写该目录 `eval.json`，并追加 `experiments/eval_log.jsonl`
 
 ## 数据管线实测
 
-F0.1 语料全量（3 × cci2 分片 90 万篇 + 游戏 QA 49,428 条），`prepareData.py` 用时 474.8 s：
+S1 扩容语料（8 × cci2 分片 = 2,400,000 篇，单分片 300,000 篇约 900MB，共 ≈7.48GB + 游戏 QA 49,428 条），`prepareData.py --targetTokens 2200000000 --valTokens 2000000 --valPermille 2 --gameRepeat 3` 用时 **1199.7 s**：
 
-- 通用语料 900,000 篇：质量过滤拒绝 262 篇（`repeated_lines` 189 / `bad_chars` 48 / `junk_heavy` 12 / `low_cjk` 12 / `too_short` 1），MinHash 近似重复 226 篇（精确重复 0，cci2 源本身已去重），超 4096 token 截断 12,021 篇（1.3%），接受 899,512 篇
+- 通用语料扫描 2,217,300 篇（达到 2.2B train 目标即停扫）：质量过滤拒绝 522 篇（`repeated_lines` 440 / `bad_chars` 114 / `junk_heavy` 23 / `low_cjk` 26 / `too_short` 2 / `repetitive` 1），MinHash 近似重复 903 篇（精确重复 0，cci2 源本身已去重），超 4096 token 截断 29,863 篇（1.3%），接受 2,213,504 篇（trainDocs 2,211,347 / valDocs 2,157）
+- val 上限 `--valTokens 2000000` 先到：`valOverflow=2286` 篇按设计丢弃（不回流 train，保证文档级互斥）
 - 游戏 QA 49,428 条：精确重复 10,103 条（20.4%）+ 近似重复 429 条 + 过滤 96 条（`too_short` 85 / `junk_heavy` 11）→ 38,800 条进入 3 轮重放（48.9M tokens，旧无去重管线 68.4M）
-- 产出：train **912.0M** tokens（通用 863.1M + 游戏 48.9M）+ val **1.63M** tokens（1,796 篇，摘要哈希 0.2% 抽样，文档级与 train 互斥；val 文档同时出现在 train 的旧泄漏已修）
+- 产出：train **2,200,105,339** tokens（4.40GB uint16 bin；通用 2,151,225,760 + 游戏 48,879,579）+ val **2,000,613** tokens（4.00MB bin，2,157 篇；新 val 的前 1,628,056 tokens 与旧 912M 语料 val 完全一致，其后为 361 篇新增文档）
+- 历史对照（F0.1 首版 3 分片 912M 语料）：用时 474.8 s，train **912.0M** tokens（通用 863.1M + 游戏 48.9M）+ val **1.63M** tokens（1,796 篇；旧 val 已冻结为 `experiments/frozen_val_912m.bin`）
 - 所有阈值与开关写进 `meta.json` 的 `pipeline` 段；`--noClean/--noQuality/--noDedup/--noNearDedup` 可做 A/B（20000 篇冒烟：开管线 67.9M tokens / 31.3 s，关管线 87.0M tokens / 17.7 s，差额主要来自游戏重复剔除）
 
 ## DPO 对齐轮

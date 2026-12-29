@@ -50,6 +50,7 @@ Tools/FrostModel/
   trainTokenizer.py train BPE 32k in-house -> data/tokenizer/tokenizer.json
   prepareData.py    data pipeline (clean / quality filter / dedup / doc boundaries) + encoding -> data/tokens/train.bin + val.bin + meta.json
   train.py          pretraining loop (resume / validation / best)
+  runExp.py         experiment runner: isolated experiments/<id>/ + exp.json + train.log + metrics.jsonl
   sft.py            ChatML SFT (alpaca Chinese + game QA)
   makePref.py       build DPO preference pairs (SFT reference answer = chosen, SFT sample = rejected)
   dpo.py            DPO alignment training (frozen reference model, policy-only optimization)
@@ -57,6 +58,7 @@ Tools/FrostModel/
   exportGguf.py     export GGUF loadable by Fimbulvetr
   exportHf.py       export HF Llama format (safetensors, directly usable with transformers/lm-eval, with numerical cross-check against the in-house forward)
   evalModel.py      three-in-one evaluation: full val.bin perplexity / fixed-prompt greedy generation smoke / lm-eval benchmark wrapper
+  evalExp.py        frozen two-suite val runner (new 2.0M val + 1.63M frozen anchor) -> eval.json + eval_log.jsonl
   selfTest.py       lightweight self-test (pre-tokenization regex + data pipeline + model forward + DPO loss + QK-Norm/300m-deep preset)
   scripts/setupEnv.ps1  create project-local .venv and install PyTorch cu128
   scripts/setupEnv.bat  same for cmd.exe (pure ASCII + CRLF)
@@ -122,19 +124,25 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
 - `train.py --preset default|300m-deep` (300m-deep = 32 layers / FFN 3072 / QK-RMSNorm; resume validates the checkpoint config against the preset)
 - `train.py --resume checkpoints/latest.pt` resume training
+- `train.py --override key=value` (repeatable; model keys = `ModelConfig` fields like `nLayer`/`qkNorm`/`ropeTheta`, train keys = `lr`/`seqLen`/`betas`, ...; `--configJson path.json` accepts flat or `{model,train,overrides}`) — run shape/hyperparameter experiments without code edits
+- `train.py --evalWindows 32` (default: fixed first 32 val windows for deterministic in-loop validation; `0` falls back to legacy random `--evalIters`); `--expId <id>` appends `metrics.jsonl`; `--benchSteps N` runs N steps only and writes throughput/peak-VRAM `bench.json`
+- `runExp.py --id <id> --note "..." -- --preset default --override lr=8e-4 ...` writes to `experiments/<id>/` (`exp.json` / `train.log` / `metrics.jsonl` / checkpoints) and never overwrites `checkpoints/`
 - `exportGguf.py --quant f16|q8_0|q4_0|q4_k|f32` (Q8_0 weights ~115MB, Q4_0 / Q4_K ~63MB, F16 ~220MB; Q4_K is the ggml 256-value/144-byte super-block, file_type 14 = Q4_K_S; `qkNorm=True` checkpoints also write `attn_q_norm` / `attn_k_norm` and `frostmol.attention.qk_norm=1`, and `frostmol.version` derives its suffix from the real parameter count, e.g. `FrostModel-F0.1-301M`)
 - `makePref.py --ckpt checkpoints/sft.pt --numPairs 1000 --maxNew 80 --temp 0.9 --valCount 100` (writes `data/pref/{train,val}.jsonl` + `meta.json`)
 - `dpo.py --ckpt checkpoints/sft.pt --beta 0.1 --lr 5e-7 --epochs 1 --microBatch 2 --gradAccum 4` (`--refCkpt` for a separate reference model; `--maxSteps` for smoke runs)
 - `exportHf.py --dtype float32|bfloat16` (default f32 preserves evaluation bit precision; cross-check threshold 1e-3, non-zero exit code if exceeded)
 - `evalModel.py --mode ppl` (canonical) vs `--maxWindows N` (sampled, log marks SAMPLED); `--mode lmeval` uses the HF directory
+- `evalExp.py --ckpt checkpoints/final.pt [--gen]`: runs both suites in one pass — new val `data/tokens/val.bin` (2.0M, main metric) + cross-corpus anchor `experiments/frozen_val_912m.bin` (1.63M); `checkpoints/*` writes `experiments/baseline/eval_<stem>.json`, `experiments/<id>/*` writes that dir's `eval.json`, and each run appends to `experiments/eval_log.jsonl`
 
 ## Data Pipeline Measurements
 
-Full F0.1 corpus (3 × cci2 shards = 900k docs + 49,428 game QA rows); `prepareData.py` took 474.8 s:
+S1 expanded corpus (8 × cci2 shards = 2,400,000 docs, 300,000 docs per shard at ~900MB, ≈7.48GB total + 49,428 game QA rows); `prepareData.py --targetTokens 2200000000 --valTokens 2000000 --valPermille 2 --gameRepeat 3` took **1199.7 s**:
 
-- General corpus 900,000 docs: quality gate rejected 262 (`repeated_lines` 189 / `bad_chars` 48 / `junk_heavy` 12 / `low_cjk` 12 / `too_short` 1), MinHash near-duplicates 226 (0 exact duplicates — cci2 is already deduplicated), truncated at 4096 tokens 12,021 (1.3%), accepted 899,512
+- General corpus scanned 2,217,300 docs (stops once the 2.2B train target is reached): quality gate rejected 522 (`repeated_lines` 440 / `bad_chars` 114 / `junk_heavy` 23 / `low_cjk` 26 / `too_short` 2 / `repetitive` 1), MinHash near-duplicates 903 (0 exact duplicates — cci2 is already deduplicated), truncated at 4096 tokens 29,863 (1.3%), accepted 2,213,504 (trainDocs 2,211,347 / valDocs 2,157)
+- The `--valTokens 2000000` cap is hit first: `valOverflow=2286` docs are dropped by design (never routed back to train, keeping document-level disjointness)
 - Game QA 49,428 rows: 10,103 exact duplicates (20.4%) + 429 near-duplicates + 96 filtered (`too_short` 85 / `junk_heavy` 11) → 38,800 accepted and replayed 3 rounds (48.9M tokens vs 68.4M under the old no-dedup pipeline)
-- Output: train **912.0M** tokens (general 863.1M + game 48.9M) + val **1.63M** tokens (1,796 docs, 0.2% digest-hash sample, disjoint from train at document level — fixes the old val/train leakage)
+- Output: train **2,200,105,339** tokens (4.40GB uint16 bin; general 2,151,225,760 + game 48,879,579) + val **2,000,613** tokens (4.00MB bin, 2,157 docs; the first 1,628,056 tokens of the new val equal the old 912M-corpus val exactly, followed by 361 new docs)
+- Historical reference (F0.1 first 3-shard 912M corpus): took 474.8 s, train **912.0M** tokens (general 863.1M + game 48.9M) + val **1.63M** tokens (1,796 docs; frozen as `experiments/frozen_val_912m.bin`)
 - All thresholds and switches are recorded in `meta.json` `pipeline`; `--noClean/--noQuality/--noDedup/--noNearDedup` allow A/B (20k-doc smoke: pipeline ON 67.9M tokens / 31.3 s vs OFF 87.0M tokens / 17.7 s; the gap is mostly game duplicate removal)
 
 ## DPO Alignment Round

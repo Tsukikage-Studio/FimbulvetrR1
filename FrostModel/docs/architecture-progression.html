@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>模型架构推进路线 · FrostModel × Fimbulvetr</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg-card: #111a2c;
+    --bg-card2: #16223a;
+    --border: #24344f;
+    --text: #dbe6f5;
+    --text-dim: #8fa3bf;
+    --accent: #4fb3ff;
+    --accent2: #7ee0d2;
+    --warn: #ffcf6e;
+    --good: #6fe08e;
+    --bad: #ff8a8a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: linear-gradient(180deg, #0b1220 0%, #0d1626 100%);
+    color: var(--text);
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.7;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 24px 80px; }
+  .lang { font-size: 13px; color: var(--text-dim); margin-bottom: 16px; }
+  .lang a { color: var(--accent); text-decoration: none; }
+  .lang a:hover { text-decoration: underline; }
+  header { margin-bottom: 26px; }
+  h1 {
+    font-size: 29px; margin: 0 0 8px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--text-dim); font-size: 14px; }
+  .sub a { color: var(--accent); text-decoration: none; }
+  .sub a:hover { text-decoration: underline; }
+  .chips { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: inline-block; padding: 4px 13px; border: 1px solid var(--border);
+    border-radius: 999px; background: var(--bg-card); color: var(--accent2); font-size: 13px;
+  }
+  .chip.warn { color: var(--warn); border-color: rgba(255,207,110,.4); }
+  h2 {
+    font-size: 21px; margin: 42px 0 14px; padding-left: 12px;
+    border-left: 4px solid var(--accent);
+  }
+  h3 { font-size: 17px; margin: 26px 0 12px; color: var(--accent2); }
+  h4 { font-size: 15px; margin: 0; color: var(--text); }
+  p, li { font-size: 15px; }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px 22px; margin: 14px 0;
+  }
+  .card.warn { border-color: rgba(255,207,110,.35); }
+  .card.good { border-color: rgba(111,224,142,.35); }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+  th, td { padding: 9px 11px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: var(--bg-card2); color: var(--accent); font-weight: 600; }
+  tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  code {
+    background: var(--bg-card2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 1px 6px; font-size: 13px;
+    font-family: Consolas, "Courier New", monospace; color: var(--accent2);
+  }
+  ul { margin: 8px 0; padding-left: 22px; }
+  li { margin: 4px 0; }
+  .stat { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0; }
+  .stat .item {
+    flex: 1 1 200px; background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 13px 16px;
+  }
+  .stat .item b { display: block; font-size: 19px; color: var(--accent2); margin-bottom: 2px; }
+  .stat .item span { color: var(--text-dim); font-size: 13px; }
+  .flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px; }
+  .flow .node {
+    background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; font-size: 13px;
+  }
+  .flow .arrow { color: var(--text-dim); font-size: 15px; }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; margin-right: 4px; white-space: nowrap; }
+  .tag.hi { background: rgba(111,224,142,.12); color: var(--good); border: 1px solid rgba(111,224,142,.4); }
+  .tag.mid { background: rgba(79,179,255,.15); color: var(--accent); border: 1px solid rgba(79,179,255,.4); }
+  .tag.low { background: rgba(255,207,110,.1); color: var(--warn); border: 1px solid rgba(255,207,110,.35); }
+  .tag.red { background: rgba(255,138,138,.1); color: var(--bad); border: 1px solid rgba(255,138,138,.35); }
+  .legend { color: var(--text-dim); font-size: 13px; margin: 4px 0 12px; }
+
+  /* progress panel */
+  .progress-panel {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 20px; margin: 16px 0 4px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+  }
+  .progress-bar {
+    flex: 1 1 320px; height: 12px; background: var(--bg-card2);
+    border: 1px solid var(--border); border-radius: 999px; overflow: hidden;
+  }
+  .progress-bar > div {
+    height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width .2s ease;
+  }
+  #progressText { font-size: 14px; color: var(--accent2); min-width: 120px; }
+  button.reset {
+    background: var(--bg-card2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+  }
+  button.reset:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* step cards */
+  .step {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 18px; margin: 12px 0;
+  }
+  .step.is-done { border-color: rgba(111,224,142,.45); background: rgba(111,224,142,.04); }
+  .step.is-done h4 { color: var(--text-dim); text-decoration: line-through; text-decoration-color: rgba(111,224,142,.6); }
+  .step-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .step-no {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 40px; padding: 2px 8px; border-radius: 7px;
+    background: var(--bg-card2); border: 1px solid var(--border);
+    color: var(--accent); font-size: 13px; font-weight: 600;
+  }
+  .done-toggle {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+    font-size: 13px; color: var(--text-dim); cursor: pointer; user-select: none;
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px;
+    background: var(--bg-card2);
+  }
+  .done-toggle input { accent-color: var(--good); cursor: pointer; }
+  .step-body { margin-top: 8px; font-size: 14px; color: var(--text); }
+  .step-body p { margin: 5px 0; font-size: 14px; }
+  .step-body b { color: var(--accent2); font-weight: 600; }
+  .phase-progress {
+    font-size: 12px; font-weight: 400; color: var(--text-dim);
+    border: 1px solid var(--border); border-radius: 999px; padding: 1px 9px;
+    margin-left: 6px; vertical-align: middle;
+  }
+  .footer { margin-top: 56px; color: var(--text-dim); font-size: 12px; border-top: 1px solid var(--border); padding-top: 16px; }
+  @media print {
+    body { background: #fff; color: #111; }
+    .progress-panel, .done-toggle { display: none; }
+    .step, .card, .stat .item { break-inside: avoid; border-color: #999; background: #fff; color: #111; }
+    code { background: #f2f2f2; color: #111; border-color: #ccc; }
+    h1 { color: #111; background: none; -webkit-text-fill-color: #111; }
+    th { background: #eee; color: #111; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="lang">简体中文 | <a href="architecture-progression.en.html">English</a></div>
+
+<header>
+  <h1>模型架构推进路线 · FrostModel × Fimbulvetr</h1>
+  <div class="sub">
+    从当前 <code>frostmol</code> 114M 稠密模型 → <code>300m-deep</code> / 460M 稠密 → 训练侧 <code>fimbulvetr</code>（MLA + MoE）→ 后训练与收口；按步骤勾选推进。<br>
+    相关：<a href="algorithm-iteration-plan.html">单卡算法极限迭代方案</a> · <a href="roadmap.html">产品路线图</a> · <a href="../../Fimbulvetr/docs/推理架构定稿.md">推理架构定稿</a> · <a href="../../Fimbulvetr/README.md">引擎 README</a>
+  </div>
+  <div class="chips">
+    <span class="chip">当前基线：FrostModel-F0.1-114M</span>
+    <span class="chip">已训 300M / 数据池 912M tokens</span>
+    <span class="chip">引擎已支持 frostmol + fimbulvetr</span>
+    <span class="chip warn">验证卡：RTX 5060 Ti 16GB</span>
+  </div>
+</header>
+
+<div class="stat">
+  <div class="item"><b>114M</b><span>12L · d768 · 12 头 / 4 KV · FFN 2560 · ctx 2048 · 32k 词表 · tied</span></div>
+  <div class="item"><b>val 4.104</b><span>best.pt（step 7999，300M tokens）</span></div>
+  <div class="item"><b>≈14.6k tok/s</b><span>114M 预训练实测（eager，32768 tok/step）</span></div>
+  <div class="item"><b>P2 待验收</b><span>自训 MLA 权重 · 460M dense vs MoE A/B · MTP / Muon（可选）</span></div>
+</div>
+
+<div class="progress-panel">
+  <strong style="font-size:14px;">推进进度</strong>
+  <div class="progress-bar"><div id="barFill"></div></div>
+  <span id="progressText">0 / 20 (0%)</span>
+  <button class="reset" id="resetBtn" type="button">重置进度</button>
+</div>
+<p class="legend">勾选每一步右侧的「完成」即可自动统计进度；进度保存在本机浏览器 localStorage，不写入仓库。</p>
+
+<h2>一、推进逻辑一览</h2>
+<div class="card">
+  <div class="flow">
+    <span class="node">0 基线 + 实验平台</span><span class="arrow">→</span>
+    <span class="node">1 frostmol 内推进<br>（零 C++ 改动）</span><span class="arrow">→</span>
+    <span class="node">2 规模：300m-deep / 460M 稠密</span><span class="arrow">→</span>
+    <span class="node">3 训练侧 fimbulvetr<br>（MLA+MoE）</span><span class="arrow">→</span>
+    <span class="node">4 可选支线<br>（Muon / MTP / QAT）</span><span class="arrow">→</span>
+    <span class="node">5 后训练 + 收口</span>
+  </div>
+  <p class="legend">排序原则：低风险、零契约改动的收益先吃满；规模上台阶先给 MoE 备好稠密对照；契约改动集中在阶段 3（引擎侧 MLA+MoE 已实现，训练侧 + 导出器 + 对拍补齐即可）；每阶段收口都跑引擎回归。</p>
+</div>
+
+<h2>二、现状与起点</h2>
+<table>
+  <tr><th>项</th><th>当前状态</th><th>对推进的含义</th></tr>
+  <tr><td>模型架构</td><td><code>frostmol</code> 稠密 LLaMA 式：RMSNorm / RoPE / GQA 4 KV 头 / SwiGLU / tied embedding；可选 QK-RMSNorm（<code>qkNorm</code>，默认 false）</td><td>大部分低风险架构变量（QK-Norm、形状、RoPE、seqLen）已具备配置入口</td></tr>
+  <tr><td>已有预设</td><td><code>default</code>（114M）与 <code>300m-deep</code>（32L / 768 / FFN 3072 / QK-Norm，301.45M，未训练）</td><td>阶段 2 可直接开训，不需要新代码</td></tr>
+  <tr><td>权重与数据</td><td>预训练 best val 4.104（300M / 912M tokens，占数据池 33%）；SFT 约 70k 对（step 8160）；DPO 1k 对（step 60）</td><td>当前模型严重欠训（Chinchilla 20× 需 2.28B tokens）</td></tr>
+  <tr><td>引擎能力</td><td><code>frostmol</code> 与 <code>fimbulvetr</code>（MLA + MoE）双架构分派；C ABI、prefix KV、fp16 KV、滑窗、量化内核、<code>fvExpertLoads</code> 均已就绪；<code>output.weight</code> 可选（支持 untied）</td><td>阶段 3 不需要改 C++ 引擎</td></tr>
+  <tr><td>数值对拍</td><td><code>makeTestGguf.py</code> 支持 <code>--arch fimbulvetr</code> 与 <code>--qkNorm</code>；<code>bench/parity.py</code> 有 <code>frostmol</code>、<code>fimbulvetr</code>、滑窗、fp16 KV 的 numpy 参考</td><td>训练侧新实现必须对齐这套参考语义</td></tr>
+  <tr><td>导出器</td><td><code>exportGguf.py</code> 目前只导出 <code>frostmol</code>（f32 / f16 / q8_0 / q4_0 / q4_k）</td><td>阶段 3 的核心增量之一：补 <code>fimbulvetr</code> 分支</td></tr>
+  <tr><td>P2 剩余项</td><td>自训 MLA 权重、460M dense vs MoE 训练 A/B；可选项 MTP 头、Muon 优化器</td><td>阶段 3 + 阶段 4 的验收目标</td></tr>
+  <tr><td>既定非目标</td><td>128K 词表（32k 冻结）、FP8、DSA / CSA / HCA / mHC、GPU 后端、AVX-512、其余 K-quant（Q5_K / Q6_K 等）</td><td>任何步骤都不触碰；模型结构改动必须能进 GGUF/引擎</td></tr>
+</table>
+
+<h2>三、阶段 0 · 基线与实验基础设施</h2>
+<p class="legend">目标：先让每个结论可比较、可复现，再改架构。预计 1–2 天。</p>
+
+<div class="phase" data-phase="0">
+  <h3>阶段 0 · 基线与实验平台 <span class="phase-progress">0/2</span></h3>
+
+  <div class="step" id="s0-1">
+    <div class="step-head">
+      <span class="step-no">0.1</span>
+      <h4>固化基线与判定阈值</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s0-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>对 <code>best.pt</code> / <code>final.pt</code> / <code>sft.pt</code> / <code>dpo.pt</code> 跑确定性评测并归档；记录当前 git hash；再跑 3 个 seed × 30M tokens 得到 val NLL 标准差 σ，确立「ΔNLL &gt; 2σ 才算胜出」的判定线。</p>
+      <p><b>改动 / 命令：</b><code>evalModel.py --mode ppl</code>（全量 val.bin，canonical）、<code>--mode gen</code>（固定 prompt 贪心）；<code>Fimbulvetr/bench/parity.py</code>、<code>host_selftest</code>、<code>bench.py --baseline</code> 存档；记录 100 步基准 <code>tok/s</code> 与峰值显存。</p>
+      <p><b>验收：</b>基线结果 JSON / 文本入库（本地 <code>experiments/baseline/</code>）；σ 与阈值确定；当前终点：114M best val 4.104、≈14.6k tok/s。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s0-2">
+    <div class="step-head">
+      <span class="step-no">0.2</span>
+      <h4>训练入口可配置化 + 固定评测</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s0-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>给 <code>train.py</code> 加 <code>--override key=value</code> 或 <code>--configJson</code>，统一覆盖 <code>ModelConfig</code> 与训练超参；把 <code>evalLoss</code> 的随机 32k token 抽样换成固定 val 窗口子集（终评仍用全量 canonical <code>evalModel.py</code>）；记录每步 <code>torch.cuda.max_memory_allocated()</code> 校准显存预算。</p>
+      <p><b>改动文件：</b><code>FrostModel/train.py</code>、<code>FrostModel/src/model.py</code>（新增 preset 或 override 解析）。</p>
+      <p><b>验收 / 退出：</b>不改代码即可跑任意超参 / 形状实验；单组 30M token 快筛 ≤0.6h；评测结果可复现。</p>
+    </div>
+  </div>
+</div>
+
+<h2>四、阶段 1 · 在 <code>frostmol</code> 契约内推进（不改 C++ 引擎）</h2>
+<p class="legend">目标：把现有架构能榨出的质量先吃满，契约风险最低。预计 1–2 周。每个实验按 30M 快筛 → 100M 中试推进。</p>
+
+<div class="phase" data-phase="1">
+  <h3>阶段 1 · frostmol 内推进 <span class="phase-progress">0/5</span></h3>
+
+  <div class="step" id="s1-1">
+    <div class="step-head">
+      <span class="step-no">1.1</span>
+      <h4>QK-RMSNorm 进主线</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>现状：</b>全链路已就绪——<code>ModelConfig.qkNorm=True</code>、<code>exportGguf.py</code> 写 <code>attn_q_norm.weight</code> / <code>attn_k_norm.weight</code> 与 <code>frostmol.attention.qk_norm=1</code>、引擎在 RoPE 前按头 RMSNorm、<code>parity-frostmol-qknorm.gguf</code> 已对拍。仅缺 114M 尺度的 A/B 数据。</p>
+      <p><b>做什么：</b>114M 尺度做 <code>qkNorm=false</code> vs <code>true</code>（配 2 档学习率，观察高 lr 下的稳定性）；30M 快筛 → 100M 中试 ×2 seeds。</p>
+      <p><b>验收 / 退出：</b>胜出则固化为 <code>114m-qknorm</code> preset（或设默认）；否则只保留在 <code>300m-deep</code> 使用。导出 + parity 已覆盖，无新代码。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-2">
+    <div class="step-head">
+      <span class="step-no">1.2</span>
+      <h4>上下文与 RoPE</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b><code>train.py --seqLen 2048</code>（<code>ctxLen=2048</code> 已支持，数据 <code>maxDocTokens=4096</code> 够用）；<code>ropeTheta</code> 10000 → 50000 / 100000 做 A/B；SFT 同样升到 2048（当前 <code>maxPrompt 512 + maxReply 768 = 1280 &gt; 1024</code> 会静默跳过部分长样本）。</p>
+      <p><b>契约：</b>GGUF 已写 <code>frostmol.rope.freq_base</code> 与 <code>context_length</code>，引擎直接读取，无需改 C++。若后续要 &gt;2048：改 <code>ctxLen</code> 并先跑 4096 窗口 parity 与显存评估。</p>
+      <p><b>验收 / 退出：</b>同 token 预算下，长文 val 窗口 NLL 不劣于 1024 口径且短文生成不掉点。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-3">
+    <div class="step-head">
+      <span class="step-no">1.3</span>
+      <h4>形状扫描（GQA / 深宽比 / FFN 比例）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-3"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>在等参数/等 token 预算下扫 <code>nHeadKv</code> 4→2/1（KV 更小、CPU 推理更快）、层数×宽度（如 16L×640、24L×512 等）、FFN 比例（2.5× / 3.5×）；只在 <code>PRESETS</code> 增加配置。</p>
+      <p><b>契约：</b>导出器按 cfg 动态写维度，引擎按元数据通用加载；注意 GQA 要求 <code>nHead % nHeadKv == 0</code>；每个新形状先 <code>makeTestGguf.py</code> + <code>parity.py</code> 冒烟。同时记录引擎 <code>bench.py</code> 的 token/s。</p>
+      <p><b>验收 / 退出：</b>选出 ≤114M 的最优形状组合（质量 + CPU 解码速度综合）。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-4">
+    <div class="step-head">
+      <span class="step-no">1.4</span>
+      <h4>untied lm_head（可选，先 A/B）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-4"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b><code>model.py</code> 加 tie 开关；<code>exportGguf.py</code> 在 untied 时写 <code>output.weight</code>，并修 <code>nParamsM</code> / 版本后缀统计（现排除 <code>lmHead.weight</code> 的前提是 tied）；<code>bench/parity.py</code> 的 <code>forwardFrostMol</code> 补 untied 分支。</p>
+      <p><b>契约：</b>引擎 <code>model.cpp</code> 已按 <code>gf_.hasTensor("output.weight")</code> 自动判 tied/untied，无需改 C++；<code>host_selftest</code> 建议加一条 untied 夹具。</p>
+      <p><b>风险 / 退出：</b>114M 增 24.6M 参数（32k 词表占比大）；A/B 胜出且导出 + 对拍 + 引擎加载全绿才合入，否则放弃。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-5">
+    <div class="step-head">
+      <span class="step-no">1.5</span>
+      <h4>训练配方与数据用量</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-5"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>扫 <code>lr</code>（4e-4 / 8e-4 / 1.2e-3）、cosine vs WSD、warmup、minLr、wd、clip、AdamW betas；把 912M 数据全量跑 1–3 epoch（当前仅 300M=33%）；调通用/游戏占比与重放轮数；Muon（P2 可选项，纯训练侧）可提前在此测。</p>
+      <p><b>契约：</b>零 GGUF / 引擎改动；所有实验写入 <code>experiments/&lt;id&gt;/</code>，不覆盖主线 <code>checkpoints/</code>。</p>
+      <p><b>验收 / 退出：</b>锁定一套 frostmol 配方，300M token 确认档 val NLL 明显优于 4.104（预期进入 3.x 区间，需 ≥2σ）。</p>
+    </div>
+  </div>
+</div>
+
+<h2>五、阶段 2 · 规模推进：300m-deep 与 460M 稠密基线</h2>
+<p class="legend">目标：模型规模上台阶（仍不改 C++ 契约），并为阶段 3 的 MoE A/B 准备稠密对照组。预计 1–2 周。</p>
+
+<div class="phase" data-phase="2">
+  <h3>阶段 2 · 规模推进 <span class="phase-progress">0/2</span></h3>
+
+  <div class="step" id="s2-1">
+    <div class="step-head">
+      <span class="step-no">2.1</span>
+      <h4>训练 300m-deep（301M · 32L · FFN 3072 · QK-Norm）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s2-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>直接用已有 preset <code>--preset 300m-deep</code>；显存约 4.8GB 状态 + 1.5–3GB 激活（microBatch 2 × seqLen 1024 × gradAccum 16 或 4×1024×8）。</p>
+      <p><b>估算：</b>按 14.6k/2.64 ≈ 5.5k tok/s，912M tokens 单 epoch ≈ 46h（优化到 ~7.5k tok/s 后 ≈ 33h）；可先 300M 看曲线再补满。</p>
+      <p><b>验收 / 退出：</b>真实权重导出 GGUF → <code>parity.py</code>（真实 QK-Norm 权重）→ <code>host_selftest</code> → <code>bench.py --baseline</code> 回归通过；确认 <code>qk_norm=1</code> 与 32 层导出对齐。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s2-2">
+    <div class="step-head">
+      <span class="step-no">2.2</span>
+      <h4>460M 稠密基线（P2 MoE 对照组）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s2-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>新增 preset（如 24–28L × d=768 / FFN 3072–4096，按参数公式核对到 ≈460M；状态显存 ≈7.4GB）；训练 0.5–1B tokens 作为 MoE 对照基线，不追求训到最优。microBatch 2 + 可选梯度检查点。</p>
+      <p><b>契约：</b><code>exportGguf.py</code> / 引擎按元数据通用加载，无 C++ 改动；新形状先 fixture 冒烟。</p>
+      <p><b>验收 / 退出：</b>460M 稠密权重可导出、引擎加载对拍通过、<code>bench.py</code> 数据存档，供阶段 3 同 token 对比。</p>
+    </div>
+  </div>
+</div>
+
+<h2>六、阶段 3 · 训练侧 <code>fimbulvetr</code>：MLA + MoE（P2 主体）</h2>
+<p class="legend">目标：补齐 P2 剩余验收——自训 MLA/MoE 权重可导出、可被引擎加载、数值对拍通过、完成 460M dense vs MoE A/B。预计 2–4 周。引擎前向已实现（<code>Fimbulvetr/src/model.cpp</code>），主要工作在训练侧 + 导出器 + 对拍。</p>
+
+<div class="phase" data-phase="3">
+  <h3>阶段 3 · fimbulvetr 训练侧 <span class="phase-progress">0/5</span></h3>
+
+  <div class="step" id="s3-1">
+    <div class="step-head">
+      <span class="step-no">3.1</span>
+      <h4>配置与 GGUF 契约映射</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b><code>ModelConfig</code> 新增带默认值的字段：<code>arch</code>（<code>frostmol</code>/<code>fimbulvetr</code>）、<code>qLoraRank</code>、<code>kvLoraRank</code>、<code>keyLength</code>、<code>valueLength</code>、<code>ropeDim</code>、<code>expertCount</code>、<code>expertUsedCount</code>、<code>expertFfn</code>、<code>expertSharedCount</code>、<code>leadingDenseBlocks</code>；新增 preset：<code>114m-moe</code>、<code>460m-dense</code>、<code>460m-moe</code>。</p>
+      <p><b>⚠️ 兼容坑：</b><code>train.py --resume</code> 用 <code>ckCfg.toDict() != cfg.toDict()</code> 比对配置；旧 checkpoint 的 config 缺新键会误报不一致。加载时先用默认值补齐再比较，或给配置加版本号。</p>
+      <p><b>验收：</b>旧 <code>default</code> / <code>300m-deep</code> checkpoint 仍可加载、续训；新字段全部有默认值。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-2">
+    <div class="step-head">
+      <span class="step-no">3.2</span>
+      <h4>PyTorch 实现 fimbulvetr 前向（严格镜像引擎）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>MLA 注意力（<code>model.cpp:761-822</code> / <code>attentionFimbulvetr</code>）：</b></p>
+      <ul>
+        <li>q 路径：<code>q_a</code> <code>d→qLoraRank</code> → RMSNorm(<code>q_a_norm</code>, qLoraRank) → <code>q_b</code> <code>qLoraRank→nHead*headDim</code>；<code>qLoraRank=0</code> 时退化为直接 <code>attn_q</code>。</li>
+        <li>kv 路径：<code>kv_a_mqa</code> <code>d→(kvLoraRank+ropeDim)</code>，切出 <code>c_kv</code> 与 <code>k_pe</code>；<code>c_kv</code> 做 RMSNorm(<code>kv_a_norm</code>, kvLoraRank) → <code>kv_b</code> <code>kvLoraRank→nHead*(qkNope+vHeadDim)</code>，每头排布 <code>[k_nope | v]</code>。</li>
+        <li>RoPE 只作用于 q 每头末尾 <code>ropeDim</code> 维与 <code>k_pe</code>（<code>qkNope = headDim − ropeDim</code>）；缩放 <code>1/sqrt(headDim)</code>；因果 mask；输出 <code>nHead*vHeadDim</code> 过 <code>attn_output</code>。</li>
+      </ul>
+      <p><b>FFN / MoE（<code>moeFfn</code> ~650-706）：</b>前 <code>leadingDenseBlocks</code> 层用稠密 SwiGLU（宽 = <code>feed_forward_length</code>）；其余层用 <code>ffn_gate_inp</code> <code>[nExpert, d]</code> 算 router → 对全部专家 softmax → top-k → 仅对 top-k 权重重新归一化（平局取专家号小者）→ 选中专家 SwiGLU（3D 权重 <code>[nExpert, out, in]</code>）→ 加共享专家（权重恒 1.0，非门控）；训练期可选 aux load-balance loss（只影响训练，不进 GGUF）。</p>
+      <p><b>实现建议：</b>114M–460M 先取 <code>nExpert</code> 8–16 / top-2 / shared 1 / leading dense 1；先写简单循环或 <code>bmm</code> 版本，正确性优先。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-3">
+    <div class="step-head">
+      <span class="step-no">3.3</span>
+      <h4>导出器扩展：<code>exportGguf.py --arch fimbulvetr</code></h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-3"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>元数据键：</b><code>general.architecture="fimbulvetr"</code>、<code>fimbulvetr.version</code>、<code>block_count</code>、<code>embedding_length</code>、<code>feed_forward_length</code>、<code>attention.head_count/key_length/value_length/q_lora_rank/kv_lora_rank</code>、<code>rope.dimension_count</code>、<code>rope.freq_base</code>、<code>attention.layer_norm_rms_epsilon</code>、<code>context_length</code>、<code>expert_count/expert_used_count/expert_feed_forward_length/expert_shared_count/leading_dense_block_count</code>、<code>general.file_type</code>。</p>
+      <p><b>张量（GGUF dims 低维在前，数据 <code>[out, in]</code> 行主序）：</b><code>attn_q_a [d,qLora]</code>、<code>attn_q_a_norm [qLora]</code>、<code>attn_q_b [qLora,nHead*headDim]</code>（或 <code>attn_q</code>）；<code>attn_kv_a_mqa [d,kvLora+ropeDim]</code>、<code>attn_kv_a_norm [kvLora]</code>、<code>attn_kv_b [kvLora,nHead*(qkNope+vHeadDim)]</code>、<code>attn_output [nHead*vHeadDim,d]</code>；稠密层 <code>ffn_gate/up/down</code>；MoE 层 <code>ffn_gate_inp [d,nExpert]</code>、<code>ffn_{gate,up}_exps [in,ffnE,nExpert]</code>、<code>ffn_down_exps [ffnE,d,nExpert]</code>、共享 <code>ffn_{gate,up,down}_shexp [in,out,nShared]</code>。</p>
+      <p><b>打包细节：</b><code>ggufWriter</code> 量化函数吃 2D 数组 → 3D 专家张量按 <b>expert-major <code>[nExp*out, in]</code></b> 展平后打包，与引擎 <code>matvecAt(rowStart = e*out)</code> 一致；<code>q8_0/q4_0</code> 列宽 32 对齐、<code>q4_k</code> 256 对齐。<code>nParamsM</code> 改为按唯一参数含共享专家统计，版本号建议升 <code>FrostModel-F0.2-&lt;参数量&gt;</code>。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-4">
+    <div class="step-head">
+      <span class="step-no">3.4</span>
+      <h4>数值对拍与训练冒烟（先于大规模训练）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-4"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>做什么：</b>tiny PyTorch fimbulvetr 权重导出 GGUF → 引擎 <code>--ids ... --dump-logits</code> vs PyTorch 前向，maxAbs ≤1e-4；至少覆盖 4 个分支：<code>qLora&gt;0 / =0</code>、纯稠密（MoE≤1）、MoE + shared、<code>ropeDim &lt; headDim</code>。</p>
+      <p><b>回归保护：</b>现有 <code>parity.py --model parity-fimbulvetr.gguf</code>、<code>host_selftest parity-fimbulvetr.gguf</code>、<code>frostmol</code> 全路径必须保持全绿。</p>
+      <p><b>冒烟：</b>0.5–2M 参数 tiny 模型训练数千步，确认 loss 下降、<code>fvExpertLoads</code> 专家负载不塌缩到单一专家；<code>export→engine parity</code> 通过。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-5">
+    <div class="step-head">
+      <span class="step-no">3.5</span>
+      <h4>训练 A/B 与 P2 验收</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-5"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><b>小尺度先验：</b>114M 级 MoE（总参 114–150M，active ≈50M，nExpert 8–16 / top-2 / shared 1 / leading dense 1）vs dense 114M；30M → 100M token 两档，比较 val NLL、峰值显存、吞吐；导出 Q8_0/Q4_0 用 <code>bench.py</code> 测 CPU 解码 tok/s。</p>
+      <p><b>正式验收：</b>460M 稠密 vs 460M MoE，同 token 预算 0.5B–1B，按总参数与激活参数两个口径分别报告；microBatch 2 + 梯度检查点；检查专家负载分布、导出 parity、引擎 bench。</p>
+      <p><b>退出：</b>P2 验收闭环——自训 MLA/MoE 权重可导出、可被引擎加载、对拍通过、A/B 结论落档；明确 <code>fimbulvetr</code> 替代主线还是保留为分支。</p>
+    </div>
+  </div>
+</div>
+
+<h2>七、阶段 4 · 可选架构支线（按需排期）</h2>
+<div class="phase" data-phase="4">
+  <h3>阶段 4 · 可选支线 <span class="phase-progress">0/3</span></h3>
+
+  <div class="step" id="s4-1">
+    <div class="step-head">
+      <span class="step-no">4.1</span>
+      <h4>Muon 优化器（P2 可选项）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p>2D 权重用 Muon、其余（embedding/norm）用 AdamW；训练侧自写轻量实现，不影响 GGUF / 引擎；可提前到阶段 1.5 测，100M token A/B ×2 seeds。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s4-2">
+    <div class="step-head">
+      <span class="step-no">4.2</span>
+      <h4>MTP 头（P2 可选项，排最后）</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p>训练侧加多头预测容易，但引擎尚未实现投机解码，需先立项：新增 GGUF 元数据/张量契约 + 推理路径 + parity；投入产出不确定。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s4-3">
+    <div class="step-head">
+      <span class="step-no">4.3</span>
+      <h4>量化感知训练 QAT</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-3"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p>在 SFT 或短续训做 Q4_0 / Q4_K 伪量化 STE，公式与 <code>quant.h</code> / <code>ggufWriter.py</code> 逐位对拍；以 QAT 前后 Q4 导出模型的 val NLL 判定；不改引擎。</p>
+    </div>
+  </div>
+</div>
+
+<h2>八、阶段 5 · 后训练适配与收口</h2>
+<div class="phase" data-phase="5">
+  <h3>阶段 5 · 后训练与收口 <span class="phase-progress">0/3</span></h3>
+
+  <div class="step" id="s5-1">
+    <div class="step-head">
+      <span class="step-no">5.1</span>
+      <h4>后训练脚本适配新架构</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-1"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><code>sft.py</code> / <code>dpo.py</code> / <code>makePref.py</code> / <code>evalModel.py</code> 按 <code>cfg.arch</code> 统一工厂实例化；<code>exportHf.py</code> 对 <code>fimbulvetr</code> / untied 明确报错不静默；SFT 升 <code>seqLen 2048</code>；<code>selfTest.py</code> 覆盖新形状。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s5-2">
+    <div class="step-head">
+      <span class="step-no">5.2</span>
+      <h4>全量回归</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-2"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p><code>FrostModel/selfTest.py</code>、<code>makeTestGguf.py</code>（新形状/新架构夹具）、<code>Fimbulvetr/bench/parity.py</code>（≤1e-3，fp16 KV ≤5e-2）、<code>fimbulvetr --selftest</code>、<code>host_selftest</code>、<code>bench.py --baseline</code>（容差 30%）、CI 全绿。</p>
+    </div>
+  </div>
+
+  <div class="step" id="s5-3">
+    <div class="step-head">
+      <span class="step-no">5.3</span>
+      <h4>文档与基线同步</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-3"> 完成</label>
+    </div>
+    <div class="step-body">
+      <p>更新 <code>Fimbulvetr/docs/推理架构定稿.md</code>（§5 P2 状态、§6 契约）、<code>FrostModel/README.md</code>（presets、版本号）、<code>Fimbulvetr/README.md</code>（状态表/里程碑），按需更新 <code>bench/baseline.json</code>。</p>
+    </div>
+  </div>
+</div>
+
+<h2>九、顺序与时间盒总览</h2>
+<table>
+  <tr><th>阶段</th><th>步骤</th><th>预计周期</th><th>依赖</th><th>对 GGUF / C++ 契约的影响</th></tr>
+  <tr><td><span class="tag mid">0</span> 基线 + 平台</td><td>0.1 – 0.2</td><td>1–2 天</td><td>—</td><td>无</td></tr>
+  <tr><td><span class="tag mid">1</span> frostmol 内推进</td><td>1.1 – 1.5</td><td>1–2 周</td><td>阶段 0</td><td>1.1/1.2/1.5 无；1.3/1.4 需同步导出 + parity，无需改 C++</td></tr>
+  <tr><td><span class="tag mid">2</span> 规模推进</td><td>2.1 – 2.2</td><td>1–2 周</td><td>阶段 1</td><td>无（引擎按元数据通用加载）</td></tr>
+  <tr><td><span class="tag hi">3</span> fimbulvetr 训练侧</td><td>3.1 – 3.5</td><td>2–4 周</td><td>阶段 2</td><td>是：训练侧 + 导出器 + 夹具/parity；引擎已实现</td></tr>
+  <tr><td><span class="tag low">4</span> 可选支线</td><td>4.1 – 4.3</td><td>按需</td><td>阶段 3</td><td>Muon / QAT 无；MTP 需引擎支持</td></tr>
+  <tr><td><span class="tag mid">5</span> 后训练与收口</td><td>5.1 – 5.3</td><td>每阶段收口</td><td>各阶段</td><td>回归校验与文档同步</td></tr>
+</table>
+
+<h2>十、算力与显存预算（RTX 5060 Ti 16GB 单卡）</h2>
+<table>
+  <tr><th>模型</th><th>显存估算（权重+AdamW+梯度 / 激活）</th><th>建议 microBatch × seqLen</th><th>吞吐估算</th><th>典型预算耗时</th></tr>
+  <tr><td>114M（default）</td><td>≈1.8 GB / 1–2 GB</td><td>4×1024 或 2×2048</td><td>14.6k → 目标 20k tok/s</td><td>100M tokens ≈1.9h → 1.4h</td></tr>
+  <tr><td>301M（300m-deep）</td><td>≈4.8 GB / 1.5–3 GB</td><td>2×1024 × gradAccum 16</td><td>≈5.5k → 7.5k tok/s</td><td>912M ≈46h → 33h</td></tr>
+  <tr><td>460M 稠密</td><td>≈7.4 GB / 2–4 GB</td><td>2×1024 + 可选检查点</td><td>≈3.6k tok/s</td><td>1B tokens ≈77h → 55h</td></tr>
+  <tr><td>460M MoE（active ≈130M 估）</td><td>≈7.4 GB / 2–4 GB</td><td>2×1024 + 梯度检查点</td><td>视 active 参数估</td><td>1B tokens ≈20–30h 估</td></tr>
+  <tr><td>1.5B 稠密</td><td>≈24 GB 状态</td><td>—</td><td>—</td><td>16GB 不可行（需 LoRA / 8-bit 优化器，另议）</td></tr>
+</table>
+<p class="legend">吞吐与耗时为估算，落地前以 100 步基准脚本实测为准；显存随 microBatch、seqLen、检查点开关变化，以 <code>max_memory_allocated()</code> 校准。</p>
+
+<h2>十一、红线与验收清单</h2>
+<div class="card warn">
+  <ul>
+    <li><strong>单变量 + 同 token 预算 + 2σ 阈值</strong>：每次只改一个变量；对比按 token 预算对齐；胜出需超过 seed 噪声底。</li>
+    <li><strong>契约同步</strong>：任何结构 / 元数据改动，同一批必须覆盖训练侧 + <code>exportGguf.py</code> + <code>ggufWriter.py</code> + 夹具（<code>makeTestGguf.py</code>）+ <code>parity.py</code> + <code>host_selftest</code> + <code>bench.py</code> + 引擎加载 + 文档 + CI。</li>
+    <li><strong>不动旧契约</strong>：32k 词表冻结；不改既有 GGUF 键语义；<code>frostmol</code> 旧路径与旧 checkpoint 不回归。</li>
+    <li><strong>非目标不碰</strong>：128K 词表、FP8、DSA / CSA / HCA / mHC、GPU 推理后端、AVX-512、Q5_K / Q6_K 等其余 K-quant。</li>
+    <li><strong>不污染主线</strong>：实验 checkpoint 写 <code>experiments/&lt;id&gt;/</code>，不覆盖 <code>checkpoints/</code> 主线权重；<code>val</code> 只做评测不做训练。</li>
+    <li><strong>近似先对拍</strong>：分块 CE、QAT 伪量化、untied / 新形状等改动，先写数值断言再上线。</li>
+  </ul>
+</div>
+
+<h2>十二、关键文件锚点</h2>
+<table>
+  <tr><th>文件</th><th>作用 / 关注点</th></tr>
+  <tr><td><code>FrostModel/src/model.py</code></td><td><code>ModelConfig</code>、<code>PRESETS</code>、<code>RMSNorm</code> / <code>Attention</code> / <code>FeedForward</code> / <code>FrostModel</code>；阶段 1 开关与阶段 3 MLA/MoE 落点</td></tr>
+  <tr><td><code>FrostModel/train.py</code></td><td>训练主循环、<code>--preset</code>、resume 配置一致性检查（新增字段需补默认值归一化）、<code>evalLoss</code></td></tr>
+  <tr><td><code>FrostModel/exportGguf.py</code></td><td>目前仅 <code>frostmol</code>（f32/f16/q8_0/q4_0/q4_k）；阶段 3 增加 <code>--arch fimbulvetr</code></td></tr>
+  <tr><td><code>FrostModel/src/ggufWriter.py</code></td><td>GGUF v3 写出与量化打包（2D）；3D 专家张量按 expert-major 展平后调用</td></tr>
+  <tr><td><code>FrostModel/makeTestGguf.py</code></td><td>tiny 夹具：<code>--arch frostmol|fimbulvetr</code>、<code>--qkNorm</code>、形状参数</td></tr>
+  <tr><td><code>Fimbulvetr/src/model.cpp</code></td><td><code>frostmol</code> 前向 708-759；<code>fimbulvetr</code> 前向 761-822；<code>moeFfn</code> ~650-706；<code>attentionFimbulvetr</code> ~563；<code>output.weight</code> 可选 116/230</td></tr>
+  <tr><td><code>Fimbulvetr/bench/parity.py</code></td><td>numpy 参考：<code>forwardFrostMol</code>（~165）、<code>forwardFimbulvetr</code>（~215）；滑窗 / fp16 KV</td></tr>
+  <tr><td><code>Fimbulvetr/docs/推理架构定稿.md</code></td><td>§3 C ABI、§5 P0/P1/P2 里程碑、§6 训练-引擎契约变更</td></tr>
+  <tr><td><code>FrostModel/evalModel.py</code></td><td>canonical <code>--mode ppl</code>、固定 prompt <code>--mode gen</code>、<code>lmeval</code></td></tr>
+  <tr><td><code>FrostModel/sft.py</code> / <code>dpo.py</code> / <code>makePref.py</code></td><td>后训练适配点（阶段 5）；SFT seqLen 2048</td></tr>
+  <tr><td><code>FrostModel/docs/algorithm-iteration-plan.html</code></td><td>单卡迭代细节：实验平台、tier 优先级、判定协议</td></tr>
+</table>
+
+<div class="footer">
+  2026-12-28 · 依据仓库实录：<code>FrostModel/src/model.py</code>（PRESETS / ModelConfig）、<code>checkpoints/*.pt</code> 元数据（114M / 300M tokens / best val 4.104 / SFT step 8160 / DPO step 60）、<code>data/tokens/meta.json</code>（912.0M / 1.63M）、<code>Fimbulvetr/src/model.cpp</code>（双架构前向）、<code>Fimbulvetr/docs/推理架构定稿.md</code> §5/§6。耗时与显存为估算，需以实测校准。
+</div>
+
+</div>
+<script>
+(function () {
+  var STORE = 'frostArchProgressionZhV1';
+  var checks = [].slice.call(document.querySelectorAll('.step-check'));
+
+  function update() {
+    var done = 0;
+    checks.forEach(function (c) {
+      var card = c.closest ? c.closest('.step') : null;
+      if (card) card.classList.toggle('is-done', !!c.checked);
+      if (c.checked) done++;
+    });
+    var total = checks.length;
+    var pct = total ? Math.round(done * 100 / total) : 0;
+    var fill = document.getElementById('barFill');
+    if (fill) fill.style.width = pct + '%';
+    var txt = document.getElementById('progressText');
+    if (txt) txt.textContent = done + ' / ' + total + ' (' + pct + '%)';
+    document.querySelectorAll('.phase').forEach(function (ph) {
+      var cs = [].slice.call(ph.querySelectorAll('.step-check'));
+      var d = cs.filter(function (c) { return c.checked; }).length;
+      var el = ph.querySelector('.phase-progress');
+      if (el && cs.length) el.textContent = d + '/' + cs.length;
+    });
+  }
+
+  function load() {
+    try {
+      var raw = localStorage.getItem(STORE);
+      if (raw) {
+        var obj = JSON.parse(raw);
+        checks.forEach(function (c) {
+          if (obj[c.getAttribute('data-id')]) c.checked = true;
+        });
+      }
+    } catch (e) {}
+    update();
+  }
+
+  function save() {
+    try {
+      var obj = {};
+      checks.forEach(function (c) { obj[c.getAttribute('data-id')] = !!c.checked; });
+      localStorage.setItem(STORE, JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  checks.forEach(function (c) {
+    c.addEventListener('change', function () { save(); update(); });
+  });
+  var rb = document.getElementById('resetBtn');
+  if (rb) {
+    rb.addEventListener('click', function () {
+      checks.forEach(function (c) { c.checked = false; });
+      try { localStorage.removeItem(STORE); } catch (e) {}
+      update();
+    });
+  }
+  load();
+})();
+</script>
+</body>
+</html>
