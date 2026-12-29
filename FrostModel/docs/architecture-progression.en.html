@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Model Architecture Progression · FrostModel × Fimbulvetr</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg-card: #111a2c;
+    --bg-card2: #16223a;
+    --border: #24344f;
+    --text: #dbe6f5;
+    --text-dim: #8fa3bf;
+    --accent: #4fb3ff;
+    --accent2: #7ee0d2;
+    --warn: #ffcf6e;
+    --good: #6fe08e;
+    --bad: #ff8a8a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: linear-gradient(180deg, #0b1220 0%, #0d1626 100%);
+    color: var(--text);
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.7;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 24px 80px; }
+  .lang { font-size: 13px; color: var(--text-dim); margin-bottom: 16px; }
+  .lang a { color: var(--accent); text-decoration: none; }
+  .lang a:hover { text-decoration: underline; }
+  header { margin-bottom: 26px; }
+  h1 {
+    font-size: 29px; margin: 0 0 8px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--text-dim); font-size: 14px; }
+  .sub a { color: var(--accent); text-decoration: none; }
+  .sub a:hover { text-decoration: underline; }
+  .chips { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: inline-block; padding: 4px 13px; border: 1px solid var(--border);
+    border-radius: 999px; background: var(--bg-card); color: var(--accent2); font-size: 13px;
+  }
+  .chip.warn { color: var(--warn); border-color: rgba(255,207,110,.4); }
+  h2 {
+    font-size: 21px; margin: 42px 0 14px; padding-left: 12px;
+    border-left: 4px solid var(--accent);
+  }
+  h3 { font-size: 17px; margin: 26px 0 12px; color: var(--accent2); }
+  h4 { font-size: 15px; margin: 0; color: var(--text); }
+  p, li { font-size: 15px; }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 18px 22px; margin: 14px 0;
+  }
+  .card.warn { border-color: rgba(255,207,110,.35); }
+  .card.good { border-color: rgba(111,224,142,.35); }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+  th, td { padding: 9px 11px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: var(--bg-card2); color: var(--accent); font-weight: 600; }
+  tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  code {
+    background: var(--bg-card2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 1px 6px; font-size: 13px;
+    font-family: Consolas, "Courier New", monospace; color: var(--accent2);
+  }
+  ul { margin: 8px 0; padding-left: 22px; }
+  li { margin: 4px 0; }
+  .stat { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0; }
+  .stat .item {
+    flex: 1 1 200px; background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 13px 16px;
+  }
+  .stat .item b { display: block; font-size: 19px; color: var(--accent2); margin-bottom: 2px; }
+  .stat .item span { color: var(--text-dim); font-size: 13px; }
+  .flow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 4px; }
+  .flow .node {
+    background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; font-size: 13px;
+  }
+  .flow .arrow { color: var(--text-dim); font-size: 15px; }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; margin-right: 4px; white-space: nowrap; }
+  .tag.hi { background: rgba(111,224,142,.12); color: var(--good); border: 1px solid rgba(111,224,142,.4); }
+  .tag.mid { background: rgba(79,179,255,.15); color: var(--accent); border: 1px solid rgba(79,179,255,.4); }
+  .tag.low { background: rgba(255,207,110,.1); color: var(--warn); border: 1px solid rgba(255,207,110,.35); }
+  .tag.red { background: rgba(255,138,138,.1); color: var(--bad); border: 1px solid rgba(255,138,138,.35); }
+  .legend { color: var(--text-dim); font-size: 13px; margin: 4px 0 12px; }
+
+  /* progress panel */
+  .progress-panel {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 20px; margin: 16px 0 4px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
+  }
+  .progress-bar {
+    flex: 1 1 320px; height: 12px; background: var(--bg-card2);
+    border: 1px solid var(--border); border-radius: 999px; overflow: hidden;
+  }
+  .progress-bar > div {
+    height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2));
+    transition: width .2s ease;
+  }
+  #progressText { font-size: 14px; color: var(--accent2); min-width: 120px; }
+  button.reset {
+    background: var(--bg-card2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+  }
+  button.reset:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* step cards */
+  .step {
+    background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 18px; margin: 12px 0;
+  }
+  .step.is-done { border-color: rgba(111,224,142,.45); background: rgba(111,224,142,.04); }
+  .step.is-done h4 { color: var(--text-dim); text-decoration: line-through; text-decoration-color: rgba(111,224,142,.6); }
+  .step-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .step-no {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 40px; padding: 2px 8px; border-radius: 7px;
+    background: var(--bg-card2); border: 1px solid var(--border);
+    color: var(--accent); font-size: 13px; font-weight: 600;
+  }
+  .done-toggle {
+    margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
+    font-size: 13px; color: var(--text-dim); cursor: pointer; user-select: none;
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px;
+    background: var(--bg-card2);
+  }
+  .done-toggle input { accent-color: var(--good); cursor: pointer; }
+  .step-body { margin-top: 8px; font-size: 14px; color: var(--text); }
+  .step-body p { margin: 5px 0; font-size: 14px; }
+  .step-body b { color: var(--accent2); font-weight: 600; }
+  .phase-progress {
+    font-size: 12px; font-weight: 400; color: var(--text-dim);
+    border: 1px solid var(--border); border-radius: 999px; padding: 1px 9px;
+    margin-left: 6px; vertical-align: middle;
+  }
+  .footer { margin-top: 56px; color: var(--text-dim); font-size: 12px; border-top: 1px solid var(--border); padding-top: 16px; }
+  @media print {
+    body { background: #fff; color: #111; }
+    .progress-panel, .done-toggle { display: none; }
+    .step, .card, .stat .item { break-inside: avoid; border-color: #999; background: #fff; color: #111; }
+    code { background: #f2f2f2; color: #111; border-color: #ccc; }
+    h1 { color: #111; background: none; -webkit-text-fill-color: #111; }
+    th { background: #eee; color: #111; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="lang"><a href="architecture-progression.html">简体中文</a> | English</div>
+
+<header>
+  <h1>Model Architecture Progression · FrostModel × Fimbulvetr</h1>
+  <div class="sub">
+    From the current <code>frostmol</code> 114M dense model → <code>300m-deep</code> / 460M dense → training-side <code>fimbulvetr</code> (MLA + MoE) → post-training and close-out; tick each step as you go.<br>
+    Related: <a href="algorithm-iteration-plan.html">Single-card algorithm iteration plan (zh)</a> · <a href="roadmap.en.html">Product roadmap</a> · <a href="../../Fimbulvetr/docs/推理架构定稿.en.md">Inference architecture finalization</a> · <a href="../../Fimbulvetr/README.en.md">Engine README</a>
+  </div>
+  <div class="chips">
+    <span class="chip">Current baseline: FrostModel-F0.1-114M</span>
+    <span class="chip">300M / 912M tokens trained</span>
+    <span class="chip">Engine supports frostmol + fimbulvetr</span>
+    <span class="chip warn">Validation card: RTX 5060 Ti 16GB</span>
+  </div>
+</header>
+
+<div class="stat">
+  <div class="item"><b>114M</b><span>12L · d768 · 12 heads / 4 KV · FFN 2560 · ctx 2048 · 32k vocab · tied</span></div>
+  <div class="item"><b>val 4.104</b><span>best.pt (step 7999, 300M tokens)</span></div>
+  <div class="item"><b>≈14.6k tok/s</b><span>measured 114M pretraining (eager, 32768 tok/step)</span></div>
+  <div class="item"><b>P2 pending acceptance</b><span>self-trained MLA weights · 460M dense vs MoE A/B · MTP / Muon (optional)</span></div>
+</div>
+
+<div class="progress-panel">
+  <strong style="font-size:14px;">Progress</strong>
+  <div class="progress-bar"><div id="barFill"></div></div>
+  <span id="progressText">0 / 20 (0%)</span>
+  <button class="reset" id="resetBtn" type="button">Reset</button>
+</div>
+<p class="legend">Tick "Done" on the right of each step to update the progress bar; state is stored in local browser localStorage only and is never committed.</p>
+
+<h2>1. Progression Logic at a Glance</h2>
+<div class="card">
+  <div class="flow">
+    <span class="node">0 Baseline + experiment platform</span><span class="arrow">→</span>
+    <span class="node">1 Advance inside frostmol<br>(zero C++ changes)</span><span class="arrow">→</span>
+    <span class="node">2 Scale: 300m-deep / 460M dense</span><span class="arrow">→</span>
+    <span class="node">3 Training-side fimbulvetr<br>(MLA + MoE)</span><span class="arrow">→</span>
+    <span class="node">4 Optional tracks<br>(Muon / MTP / QAT)</span><span class="arrow">→</span>
+    <span class="node">5 Post-training + close-out</span>
+  </div>
+  <p class="legend">Ordering principle: harvest the low-risk, zero-contract gains first; establish the dense baselines before MoE A/B; concentrate contract work in Stage 3 (the engine already implements MLA+MoE — only training side, exporter and parity are needed); run engine regressions at every stage close-out.</p>
+</div>
+
+<h2>2. Current State and Starting Point</h2>
+<table>
+  <tr><th>Item</th><th>Current state</th><th>Implication for progression</th></tr>
+  <tr><td>Model architecture</td><td><code>frostmol</code> dense LLaMA-style: RMSNorm / RoPE / GQA with 4 KV heads / SwiGLU / tied embedding; optional QK-RMSNorm (<code>qkNorm</code>, default false)</td><td>Most low-risk architecture knobs (QK-Norm, shapes, RoPE, seqLen) already have config entry points</td></tr>
+  <tr><td>Existing presets</td><td><code>default</code> (114M) and <code>300m-deep</code> (32L / 768 / FFN 3072 / QK-Norm, 301.45M, not yet trained)</td><td>Stage 2 can start training immediately without new code</td></tr>
+  <tr><td>Weights and data</td><td>Pretrain best val 4.104 (300M / 912M tokens, 33% of data pool); SFT ~70k pairs (step 8160); DPO 1k pairs (step 60)</td><td>Current model is heavily undertrained (Chinchilla 20× needs 2.28B tokens)</td></tr>
+  <tr><td>Engine capabilities</td><td>Dual-architecture dispatch for <code>frostmol</code> and <code>fimbulvetr</code> (MLA + MoE); C ABI, prefix KV, fp16 KV, sliding window, quant kernels, <code>fvExpertLoads</code> all ready; <code>output.weight</code> optional (untied supported)</td><td>Stage 3 needs no C++ engine changes</td></tr>
+  <tr><td>Numerical parity</td><td><code>makeTestGguf.py</code> supports <code>--arch fimbulvetr</code> and <code>--qkNorm</code>; <code>bench/parity.py</code> has numpy references for <code>frostmol</code>, <code>fimbulvetr</code>, sliding window and fp16 KV</td><td>New training-side code must match these reference semantics</td></tr>
+  <tr><td>Exporter</td><td><code>exportGguf.py</code> currently exports <code>frostmol</code> only (f32 / f16 / q8_0 / q4_0 / q4_k)</td><td>Core Stage 3 deliverable: add the <code>fimbulvetr</code> branch</td></tr>
+  <tr><td>P2 remaining items</td><td>Self-trained MLA weights, 460M dense vs MoE training A/B; optional MTP head and Muon optimizer</td><td>Acceptance targets for Stage 3 + Stage 4</td></tr>
+  <tr><td>Declared non-goals</td><td>128K vocab (32k frozen), FP8, DSA / CSA / HCA / mHC, GPU backend, AVX-512, other K-quants (Q5_K / Q6_K, etc.)</td><td>Never touched by any step; architecture changes must fit GGUF/engine</td></tr>
+</table>
+
+<h2>3. Stage 0 · Baseline and Experiment Infrastructure</h2>
+<p class="legend">Goal: make every conclusion comparable and reproducible before touching the architecture. Estimated 1–2 days.</p>
+
+<div class="phase" data-phase="0">
+  <h3>Stage 0 · Baseline and experiment platform <span class="phase-progress">0/2</span></h3>
+
+  <div class="step" id="s0-1">
+    <div class="step-head">
+      <span class="step-no">0.1</span>
+      <h4>Freeze the baseline and the decision threshold</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s0-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Run deterministic evaluation on <code>best.pt</code> / <code>final.pt</code> / <code>sft.pt</code> / <code>dpo.pt</code> and archive results; record the current git hash; run 3 seeds × 30M tokens to measure the val NLL standard deviation σ and set the "ΔNLL &gt; 2σ to win" rule.</p>
+      <p><b>Changes / commands:</b> <code>evalModel.py --mode ppl</code> (full val.bin, canonical), <code>--mode gen</code> (fixed greedy prompts); archive <code>Fimbulvetr/bench/parity.py</code>, <code>host_selftest</code>, <code>bench.py --baseline</code>; record 100-step baseline <code>tok/s</code> and peak VRAM.</p>
+      <p><b>Acceptance:</b> baseline JSON/text stored locally in <code>experiments/baseline/</code>; σ and threshold fixed; current endpoints: 114M best val 4.104, ≈14.6k tok/s.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s0-2">
+    <div class="step-head">
+      <span class="step-no">0.2</span>
+      <h4>Make training entry points configurable + fixed evaluation</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s0-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Add <code>--override key=value</code> or <code>--configJson</code> to <code>train.py</code> to override <code>ModelConfig</code> and training hyperparameters uniformly; replace the random 32k-token sampling in <code>evalLoss</code> with a fixed subset of val windows (final evaluation still uses full canonical <code>evalModel.py</code>); log <code>torch.cuda.max_memory_allocated()</code> to calibrate the VRAM budget.</p>
+      <p><b>Files:</b> <code>FrostModel/train.py</code>, <code>FrostModel/src/model.py</code> (new presets or override parsing).</p>
+      <p><b>Acceptance / exit:</b> Any hyperparameter / shape experiment runs without code edits; a 30M-token screen takes ≤0.6h; evaluation is reproducible.</p>
+    </div>
+  </div>
+</div>
+
+<h2>4. Stage 1 · Advance Inside the <code>frostmol</code> Contract (No C++ Engine Changes)</h2>
+<p class="legend">Goal: harvest the quality available from the current architecture first, with minimal contract risk. Estimated 1–2 weeks. Run each experiment as a 30M screen → 100M pilot.</p>
+
+<div class="phase" data-phase="1">
+  <h3>Stage 1 · Inside frostmol <span class="phase-progress">0/5</span></h3>
+
+  <div class="step" id="s1-1">
+    <div class="step-head">
+      <span class="step-no">1.1</span>
+      <h4>Promote QK-RMSNorm to the mainline</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Status:</b> The whole chain is ready — <code>ModelConfig.qkNorm=True</code>, <code>exportGguf.py</code> writes <code>attn_q_norm.weight</code> / <code>attn_k_norm.weight</code> and <code>frostmol.attention.qk_norm=1</code>, the engine applies per-head RMSNorm before RoPE, and <code>parity-frostmol-qknorm.gguf</code> already passes. Only 114M-scale A/B data is missing.</p>
+      <p><b>Do:</b> A/B <code>qkNorm=false</code> vs <code>true</code> at 114M (with 2 learning rates to check high-lr stability); 30M screen → 100M pilot ×2 seeds.</p>
+      <p><b>Acceptance / exit:</b> If it wins, solidify as a <code>114m-qknorm</code> preset (or make it default); otherwise keep it for <code>300m-deep</code> only. Export + parity already covered; no new code.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-2">
+    <div class="step-head">
+      <span class="step-no">1.2</span>
+      <h4>Context length and RoPE</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> <code>train.py --seqLen 2048</code> (<code>ctxLen=2048</code> already supported; data <code>maxDocTokens=4096</code> is sufficient); A/B <code>ropeTheta</code> 10000 → 50000 / 100000; raise SFT to 2048 as well (currently <code>maxPrompt 512 + maxReply 768 = 1280 &gt; 1024</code> silently skips some long samples).</p>
+      <p><b>Contract:</b> GGUF already writes <code>frostmol.rope.freq_base</code> and <code>context_length</code>; the engine reads them directly, no C++ changes. For &gt;2048 later: change <code>ctxLen</code> and first run a 4096-window parity and VRAM check.</p>
+      <p><b>Acceptance / exit:</b> At equal token budget, long-window val NLL is no worse than the 1024 baseline and short-prompt generation does not regress.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-3">
+    <div class="step-head">
+      <span class="step-no">1.3</span>
+      <h4>Shape sweep (GQA / depth-width / FFN ratio)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-3"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> At equal parameter/token budget sweep <code>nHeadKv</code> 4→2/1 (smaller KV, faster CPU inference), depth × width (e.g., 16L×640, 24L×512), FFN ratio (2.5× / 3.5×); add entries to <code>PRESETS</code> only.</p>
+      <p><b>Contract:</b> The exporter writes dimensions dynamically from cfg and the engine loads generically from metadata; note GQA requires <code>nHead % nHeadKv == 0</code>; smoke-test every new shape with <code>makeTestGguf.py</code> + <code>parity.py</code>. Also record engine <code>bench.py</code> token/s.</p>
+      <p><b>Acceptance / exit:</b> Pick the best shape combination at ≤114M (quality + CPU decode speed combined).</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-4">
+    <div class="step-head">
+      <span class="step-no">1.4</span>
+      <h4>Untied lm_head (optional, A/B first)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-4"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Add a tie toggle in <code>model.py</code>; when untied, <code>exportGguf.py</code> writes <code>output.weight</code> and fixes the <code>nParamsM</code> / version suffix accounting (currently it excludes <code>lmHead.weight</code> assuming tied); add an untied branch to <code>forwardFrostMol</code> in <code>bench/parity.py</code>.</p>
+      <p><b>Contract:</b> Engine <code>model.cpp</code> already detects tied vs untied via <code>gf_.hasTensor("output.weight")</code>; no C++ changes. Add an untied fixture to <code>host_selftest</code>.</p>
+      <p><b>Risk / exit:</b> Adds 24.6M parameters at 114M (32k vocab dominates); merge only if A/B wins and export + parity + engine load are all green, otherwise drop.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s1-5">
+    <div class="step-head">
+      <span class="step-no">1.5</span>
+      <h4>Training recipe and data usage</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s1-5"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Sweep <code>lr</code> (4e-4 / 8e-4 / 1.2e-3), cosine vs WSD, warmup, minLr, wd, clip, AdamW betas; run all 912M data for 1–3 epochs (currently only 300M = 33%); tune general/game mix and replay rounds; Muon (P2 optional, training-side only) can also be tested here.</p>
+      <p><b>Contract:</b> Zero GGUF / engine changes; every experiment writes to <code>experiments/&lt;id&gt;/</code> and never overwrites mainline <code>checkpoints/</code>.</p>
+      <p><b>Acceptance / exit:</b> Lock a frostmol recipe; at the 300M-token confirmation budget the val NLL must clearly beat 4.104 (expected to land in the 3.x range, beyond 2σ).</p>
+    </div>
+  </div>
+</div>
+
+<h2>5. Stage 2 · Scale Up: 300m-deep and the 460M Dense Baseline</h2>
+<p class="legend">Goal: step up model scale (still no C++ engine changes) and prepare the dense control group for the Stage 3 MoE A/B. Estimated 1–2 weeks.</p>
+
+<div class="phase" data-phase="2">
+  <h3>Stage 2 · Scale up <span class="phase-progress">0/2</span></h3>
+
+  <div class="step" id="s2-1">
+    <div class="step-head">
+      <span class="step-no">2.1</span>
+      <h4>Train 300m-deep (301M · 32L · FFN 3072 · QK-Norm)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s2-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Use the existing preset <code>--preset 300m-deep</code>; VRAM ≈4.8GB state + 1.5–3GB activations (microBatch 2 × seqLen 1024 × gradAccum 16, or 4×1024×8).</p>
+      <p><b>Estimate:</b> At 14.6k/2.64 ≈ 5.5k tok/s, one 912M-token epoch ≈ 46h (≈33h at ~7.5k tok/s after speedups); start with 300M to inspect the curve, then fill up.</p>
+      <p><b>Acceptance / exit:</b> Export real weights to GGUF → <code>parity.py</code> (real QK-Norm weights) → <code>host_selftest</code> → <code>bench.py --baseline</code> all pass; confirm <code>qk_norm=1</code> and 32-layer export align.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s2-2">
+    <div class="step-head">
+      <span class="step-no">2.2</span>
+      <h4>460M dense baseline (control group for P2 MoE)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s2-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Add a preset (e.g., 24–28L × d=768 / FFN 3072–4096, verified by the parameter formula to ≈460M; state memory ≈7.4GB); train 0.5–1B tokens as the MoE control baseline, not aiming for optimal fit. microBatch 2 + optional gradient checkpointing.</p>
+      <p><b>Contract:</b> <code>exportGguf.py</code> / engine load generically from metadata; no C++ changes; smoke-test new shapes with fixtures first.</p>
+      <p><b>Acceptance / exit:</b> 460M dense weights export, pass engine-load parity, and have <code>bench.py</code> numbers archived for equal-token comparison in Stage 3.</p>
+    </div>
+  </div>
+</div>
+
+<h2>6. Stage 3 · Training-Side <code>fimbulvetr</code>: MLA + MoE (P2 Main Work)</h2>
+<p class="legend">Goal: close the remaining P2 items — self-trained MLA/MoE weights export cleanly, load in the engine, pass numerical parity, and complete the 460M dense vs MoE A/B. Estimated 2–4 weeks. The engine forward is already implemented (<code>Fimbulvetr/src/model.cpp</code>); the work is training side + exporter + parity.</p>
+
+<div class="phase" data-phase="3">
+  <h3>Stage 3 · fimbulvetr training side <span class="phase-progress">0/5</span></h3>
+
+  <div class="step" id="s3-1">
+    <div class="step-head">
+      <span class="step-no">3.1</span>
+      <h4>Config and GGUF contract mapping</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Add defaulted fields to <code>ModelConfig</code>: <code>arch</code> (<code>frostmol</code>/<code>fimbulvetr</code>), <code>qLoraRank</code>, <code>kvLoraRank</code>, <code>keyLength</code>, <code>valueLength</code>, <code>ropeDim</code>, <code>expertCount</code>, <code>expertUsedCount</code>, <code>expertFfn</code>, <code>expertSharedCount</code>, <code>leadingDenseBlocks</code>; add presets: <code>114m-moe</code>, <code>460m-dense</code>, <code>460m-moe</code>.</p>
+      <p><b>⚠️ Compatibility trap:</b> <code>train.py --resume</code> compares configs via <code>ckCfg.toDict() != cfg.toDict()</code>; old checkpoints lack the new keys and would falsely mismatch. Normalize with defaults before comparing, or add a config version field.</p>
+      <p><b>Acceptance:</b> Old <code>default</code>/<code>300m-deep</code> checkpoints still load and resume; every new field has a default.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-2">
+    <div class="step-head">
+      <span class="step-no">3.2</span>
+      <h4>Implement the fimbulvetr forward in PyTorch (mirror the engine exactly)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>MLA attention (<code>model.cpp:761-822</code> / <code>attentionFimbulvetr</code>):</b></p>
+      <ul>
+        <li>Query path: <code>q_a</code> <code>d→qLoraRank</code> → RMSNorm(<code>q_a_norm</code>, qLoraRank) → <code>q_b</code> <code>qLoraRank→nHead*headDim</code>; when <code>qLoraRank=0</code>, fall back to a direct <code>attn_q</code>.</li>
+        <li>KV path: <code>kv_a_mqa</code> <code>d→(kvLoraRank+ropeDim)</code>, split into <code>c_kv</code> and <code>k_pe</code>; RMSNorm <code>c_kv</code> with <code>kv_a_norm</code> (kvLoraRank) → <code>kv_b</code> <code>kvLoraRank→nHead*(qkNope+vHeadDim)</code>, per-head layout <code>[k_nope | v]</code>.</li>
+        <li>RoPE applies only to the last <code>ropeDim</code> dims of each q head and to <code>k_pe</code> (<code>qkNope = headDim − ropeDim</code>); scale <code>1/sqrt(headDim)</code>; causal mask; output <code>nHead*vHeadDim</code> goes through <code>attn_output</code>.</li>
+      </ul>
+      <p><b>FFN / MoE (<code>moeFfn</code> ~650-706):</b> the first <code>leadingDenseBlocks</code> layers use dense SwiGLU (width = <code>feed_forward_length</code>); the rest use <code>ffn_gate_inp</code> <code>[nExpert, d]</code> router → softmax over all experts → top-k → renormalize only the top-k weights (ties go to the lower expert index) → selected experts' SwiGLU (3D weights <code>[nExpert, out, in]</code>) → add shared experts (weight always 1.0, not gated); optional training-time aux load-balance loss (affects training only, never enters GGUF).</p>
+      <p><b>Implementation advice:</b> For 114M–460M start with <code>nExpert</code> 8–16 / top-2 / shared 1 / leading dense 1; a simple loop or <code>bmm</code> version is fine — correctness first.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-3">
+    <div class="step-head">
+      <span class="step-no">3.3</span>
+      <h4>Extend the exporter: <code>exportGguf.py --arch fimbulvetr</code></h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-3"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Metadata keys:</b> <code>general.architecture="fimbulvetr"</code>, <code>fimbulvetr.version</code>, <code>block_count</code>, <code>embedding_length</code>, <code>feed_forward_length</code>, <code>attention.head_count/key_length/value_length/q_lora_rank/kv_lora_rank</code>, <code>rope.dimension_count</code>, <code>rope.freq_base</code>, <code>attention.layer_norm_rms_epsilon</code>, <code>context_length</code>, <code>expert_count/expert_used_count/expert_feed_forward_length/expert_shared_count/leading_dense_block_count</code>, <code>general.file_type</code>.</p>
+      <p><b>Tensors (GGUF dims low-first, data row-major <code>[out, in]</code>):</b> <code>attn_q_a [d,qLora]</code>, <code>attn_q_a_norm [qLora]</code>, <code>attn_q_b [qLora,nHead*headDim]</code> (or <code>attn_q</code>); <code>attn_kv_a_mqa [d,kvLora+ropeDim]</code>, <code>attn_kv_a_norm [kvLora]</code>, <code>attn_kv_b [kvLora,nHead*(qkNope+vHeadDim)]</code>, <code>attn_output [nHead*vHeadDim,d]</code>; dense layers <code>ffn_gate/up/down</code>; MoE layers <code>ffn_gate_inp [d,nExpert]</code>, <code>ffn_{gate,up}_exps [in,ffnE,nExpert]</code>, <code>ffn_down_exps [ffnE,d,nExpert]</code>, shared <code>ffn_{gate,up,down}_shexp [in,out,nShared]</code>.</p>
+      <p><b>Packing details:</b> <code>ggufWriter</code> quant functions take 2D arrays → flatten 3D expert tensors in <b>expert-major <code>[nExp*out, in]</code></b> before packing, matching engine <code>matvecAt(rowStart = e*out)</code>; <code>q8_0/q4_0</code> require cols % 32 == 0, <code>q4_k</code> requires cols % 256 == 0. Count <code>nParamsM</code> over unique params including shared experts; bump the version to <code>FrostModel-F0.2-&lt;params&gt;</code>.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-4">
+    <div class="step-head">
+      <span class="step-no">3.4</span>
+      <h4>Numerical parity and training smoke test (before large-scale training)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-4"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Do:</b> Export a tiny PyTorch fimbulvetr checkpoint to GGUF → compare engine <code>--ids ... --dump-logits</code> against the PyTorch forward, maxAbs ≤1e-4; cover at least 4 branches: <code>qLora&gt;0 / =0</code>, dense-only (MoE≤1), MoE + shared, <code>ropeDim &lt; headDim</code>.</p>
+      <p><b>Regression guard:</b> Existing <code>parity.py --model parity-fimbulvetr.gguf</code>, <code>host_selftest parity-fimbulvetr.gguf</code> and all <code>frostmol</code> paths must stay green.</p>
+      <p><b>Smoke:</b> Train a 0.5–2M-parameter tiny model for a few thousand steps; confirm loss decreases and <code>fvExpertLoads</code> does not collapse onto a single expert; <code>export→engine parity</code> passes.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s3-5">
+    <div class="step-head">
+      <span class="step-no">3.5</span>
+      <h4>Training A/B and P2 acceptance</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s3-5"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><b>Small-scale pilot:</b> 114M-class MoE (114–150M total, ≈50M active, nExpert 8–16 / top-2 / shared 1 / leading dense 1) vs dense 114M; 30M → 100M token budgets, compare val NLL, peak VRAM and throughput; export Q8_0/Q4_0 and measure CPU decode tok/s with <code>bench.py</code>.</p>
+      <p><b>Formal acceptance:</b> 460M dense vs 460M MoE at equal 0.5B–1B token budgets, reported separately for total and active parameters; microBatch 2 + gradient checkpointing; check expert load distribution, export parity and engine bench.</p>
+      <p><b>Exit:</b> P2 acceptance closed — self-trained MLA/MoE weights export, load in the engine, pass parity, A/B conclusion recorded; decide whether <code>fimbulvetr</code> replaces the mainline or stays a branch.</p>
+    </div>
+  </div>
+</div>
+
+<h2>7. Stage 4 · Optional Tracks (Schedule as Needed)</h2>
+<div class="phase" data-phase="4">
+  <h3>Stage 4 · Optional tracks <span class="phase-progress">0/3</span></h3>
+
+  <div class="step" id="s4-1">
+    <div class="step-head">
+      <span class="step-no">4.1</span>
+      <h4>Muon optimizer (P2 optional)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p>Use Muon for 2D weights and AdamW for the rest (embeddings/norms); implement a lightweight training-side version, no GGUF / engine impact; can be pulled forward into Stage 1.5, 100M-token A/B ×2 seeds.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s4-2">
+    <div class="step-head">
+      <span class="step-no">4.2</span>
+      <h4>MTP head (P2 optional, last priority)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p>Adding a multi-token prediction head in training is easy, but the engine has no speculative-decoding implementation yet; it needs a separate task first: new GGUF metadata/tensor contract + inference path + parity. ROI is uncertain.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s4-3">
+    <div class="step-head">
+      <span class="step-no">4.3</span>
+      <h4>Quantization-aware training (QAT)</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s4-3"> Done</label>
+    </div>
+    <div class="step-body">
+      <p>Apply Q4_0 / Q4_K fake-quant STE during SFT or short continued pretraining, formula bit-checked against <code>quant.h</code> / <code>ggufWriter.py</code>; judge by val NLL of the exported Q4 model before/after QAT; no engine changes.</p>
+    </div>
+  </div>
+</div>
+
+<h2>8. Stage 5 · Post-Training Adaptation and Close-Out</h2>
+<div class="phase" data-phase="5">
+  <h3>Stage 5 · Post-training and close-out <span class="phase-progress">0/3</span></h3>
+
+  <div class="step" id="s5-1">
+    <div class="step-head">
+      <span class="step-no">5.1</span>
+      <h4>Adapt post-training scripts to the new architecture</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-1"> Done</label>
+    </div>
+    <div class="step-body">
+      <p>Instantiate through a unified factory keyed on <code>cfg.arch</code> in <code>sft.py</code> / <code>dpo.py</code> / <code>makePref.py</code> / <code>evalModel.py</code>; <code>exportHf.py</code> must explicitly error for <code>fimbulvetr</code> / untied instead of failing silently; raise SFT to <code>seqLen 2048</code>; cover new shapes in <code>selfTest.py</code>.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s5-2">
+    <div class="step-head">
+      <span class="step-no">5.2</span>
+      <h4>Full regression</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-2"> Done</label>
+    </div>
+    <div class="step-body">
+      <p><code>FrostModel/selfTest.py</code>, <code>makeTestGguf.py</code> (new shape/architecture fixtures), <code>Fimbulvetr/bench/parity.py</code> (≤1e-3, fp16 KV ≤5e-2), <code>fimbulvetr --selftest</code>, <code>host_selftest</code>, <code>bench.py --baseline</code> (30% tolerance), and CI all green.</p>
+    </div>
+  </div>
+
+  <div class="step" id="s5-3">
+    <div class="step-head">
+      <span class="step-no">5.3</span>
+      <h4>Sync docs and baselines</h4>
+      <label class="done-toggle"><input class="step-check" type="checkbox" data-id="s5-3"> Done</label>
+    </div>
+    <div class="step-body">
+      <p>Update <code>Fimbulvetr/docs/推理架构定稿.md</code> (§5 P2 status, §6 contracts; and the English mirror), <code>FrostModel/README.md</code> (presets, version), <code>Fimbulvetr/README.md</code> (status table/milestones), and <code>bench/baseline.json</code> if the measurement basis changed.</p>
+    </div>
+  </div>
+</div>
+
+<h2>9. Order and Time-Box Overview</h2>
+<table>
+  <tr><th>Stage</th><th>Steps</th><th>Est. duration</th><th>Depends on</th><th>GGUF / C++ contract impact</th></tr>
+  <tr><td><span class="tag mid">0</span> Baseline + platform</td><td>0.1 – 0.2</td><td>1–2 days</td><td>—</td><td>None</td></tr>
+  <tr><td><span class="tag mid">1</span> Inside frostmol</td><td>1.1 – 1.5</td><td>1–2 weeks</td><td>Stage 0</td><td>1.1/1.2/1.5 none; 1.3/1.4 need exporter + parity sync, no C++ changes</td></tr>
+  <tr><td><span class="tag mid">2</span> Scale up</td><td>2.1 – 2.2</td><td>1–2 weeks</td><td>Stage 1</td><td>None (engine loads generically from metadata)</td></tr>
+  <tr><td><span class="tag hi">3</span> fimbulvetr training side</td><td>3.1 – 3.5</td><td>2–4 weeks</td><td>Stage 2</td><td>Yes: training side + exporter + fixture/parity; engine already implemented</td></tr>
+  <tr><td><span class="tag low">4</span> Optional tracks</td><td>4.1 – 4.3</td><td>As needed</td><td>Stage 3</td><td>Muon / QAT none; MTP needs engine support</td></tr>
+  <tr><td><span class="tag mid">5</span> Post-training + close-out</td><td>5.1 – 5.3</td><td>Each milestone</td><td>All stages</td><td>Regression checks and doc sync</td></tr>
+</table>
+
+<h2>10. Compute and VRAM Budget (Single RTX 5060 Ti 16GB)</h2>
+<table>
+  <tr><th>Model</th><th>VRAM estimate (weights+AdamW+grads / activations)</th><th>Suggested microBatch × seqLen</th><th>Throughput estimate</th><th>Typical budget time</th></tr>
+  <tr><td>114M (default)</td><td>≈1.8 GB / 1–2 GB</td><td>4×1024 or 2×2048</td><td>14.6k → target 20k tok/s</td><td>100M tokens ≈1.9h → 1.4h</td></tr>
+  <tr><td>301M (300m-deep)</td><td>≈4.8 GB / 1.5–3 GB</td><td>2×1024 × gradAccum 16</td><td>≈5.5k → 7.5k tok/s</td><td>912M ≈46h → 33h</td></tr>
+  <tr><td>460M dense</td><td>≈7.4 GB / 2–4 GB</td><td>2×1024 + optional checkpointing</td><td>≈3.6k tok/s</td><td>1B tokens ≈77h → 55h</td></tr>
+  <tr><td>460M MoE (≈130M active, est.)</td><td>≈7.4 GB / 2–4 GB</td><td>2×1024 + gradient checkpointing</td><td>Depends on active params (est.)</td><td>1B tokens ≈20–30h est.</td></tr>
+  <tr><td>1.5B dense</td><td>≈24 GB state</td><td>—</td><td>—</td><td>Infeasible on 16GB (needs LoRA / 8-bit optimizer, separate plan)</td></tr>
+</table>
+<p class="legend">Throughput and time figures are estimates; measure with the 100-step benchmark before committing. VRAM varies with microBatch, seqLen and checkpointing; calibrate with <code>max_memory_allocated()</code>.</p>
+
+<h2>11. Red Lines and Acceptance Checklist</h2>
+<div class="card warn">
+  <ul>
+    <li><strong>Single variable + equal token budget + 2σ threshold:</strong> change one variable per experiment; compare at matched token budgets; a win must exceed the seed noise floor.</li>
+    <li><strong>Contract sync:</strong> any architecture / metadata change must, in the same batch, cover training side + <code>exportGguf.py</code> + <code>ggufWriter.py</code> + fixtures (<code>makeTestGguf.py</code>) + <code>parity.py</code> + <code>host_selftest</code> + <code>bench.py</code> + engine load + docs + CI.</li>
+    <li><strong>Preserve old contracts:</strong> 32k vocab frozen; never change the semantics of existing GGUF keys; old <code>frostmol</code> path and old checkpoints must not regress.</li>
+    <li><strong>Don't touch non-goals:</strong> 128K vocab, FP8, DSA / CSA / HCA / mHC, GPU inference backend, AVX-512, other K-quants such as Q5_K / Q6_K.</li>
+    <li><strong>Don't pollute the mainline:</strong> experiment checkpoints go to <code>experiments/&lt;id&gt;/</code>, never overwrite <code>checkpoints/</code>; <code>val</code> is for evaluation only, never training.</li>
+    <li><strong>Parity before approximations:</strong> chunked CE, QAT fake-quant, untied / new shapes must have numerical assertions before shipping.</li>
+  </ul>
+</div>
+
+<h2>12. Key File Anchors</h2>
+<table>
+  <tr><th>File</th><th>Role / focus</th></tr>
+  <tr><td><code>FrostModel/src/model.py</code></td><td><code>ModelConfig</code>, <code>PRESETS</code>, <code>RMSNorm</code> / <code>Attention</code> / <code>FeedForward</code> / <code>FrostModel</code>; home for Stage 1 toggles and Stage 3 MLA/MoE</td></tr>
+  <tr><td><code>FrostModel/train.py</code></td><td>Training loop, <code>--preset</code>, resume config equality check (new fields need default normalization), <code>evalLoss</code></td></tr>
+  <tr><td><code>FrostModel/exportGguf.py</code></td><td>Currently <code>frostmol</code> only (f32/f16/q8_0/q4_0/q4_k); add <code>--arch fimbulvetr</code> in Stage 3</td></tr>
+  <tr><td><code>FrostModel/src/ggufWriter.py</code></td><td>GGUF v3 writer and quant packing (2D); flatten 3D expert tensors expert-major before calling</td></tr>
+  <tr><td><code>FrostModel/makeTestGguf.py</code></td><td>Tiny fixtures: <code>--arch frostmol|fimbulvetr</code>, <code>--qkNorm</code>, shape args</td></tr>
+  <tr><td><code>Fimbulvetr/src/model.cpp</code></td><td><code>frostmol</code> forward 708-759; <code>fimbulvetr</code> forward 761-822; <code>moeFfn</code> ~650-706; <code>attentionFimbulvetr</code> ~563; optional <code>output.weight</code> 116/230</td></tr>
+  <tr><td><code>Fimbulvetr/bench/parity.py</code></td><td>Numpy references: <code>forwardFrostMol</code> (~165), <code>forwardFimbulvetr</code> (~215); sliding window / fp16 KV</td></tr>
+  <tr><td><code>Fimbulvetr/docs/推理架构定稿.md</code> (and <code>.en.md</code>)</td><td>§3 C ABI, §5 P0/P1/P2 milestones, §6 training-engine contract changes</td></tr>
+  <tr><td><code>FrostModel/evalModel.py</code></td><td>Canonical <code>--mode ppl</code>, fixed-prompt <code>--mode gen</code>, <code>lmeval</code></td></tr>
+  <tr><td><code>FrostModel/sft.py</code> / <code>dpo.py</code> / <code>makePref.py</code></td><td>Post-training adaptation points (Stage 5); SFT seqLen 2048</td></tr>
+  <tr><td><code>FrostModel/docs/algorithm-iteration-plan.html</code></td><td>Single-card iteration details: experiment platform, tier priorities, decision protocol</td></tr>
+</table>
+
+<div class="footer">
+  2026-12-28 · Based on repository evidence: <code>FrostModel/src/model.py</code> (PRESETS / ModelConfig), <code>checkpoints/*.pt</code> metadata (114M / 300M tokens / best val 4.104 / SFT step 8160 / DPO step 60), <code>data/tokens/meta.json</code> (912.0M / 1.63M), <code>Fimbulvetr/src/model.cpp</code> (dual-architecture forward), <code>Fimbulvetr/docs/推理架构定稿.md</code> §5/§6. Time and VRAM figures are estimates and must be calibrated by measurement.
+</div>
+
+</div>
+<script>
+(function () {
+  var STORE = 'frostArchProgressionEnV1';
+  var checks = [].slice.call(document.querySelectorAll('.step-check'));
+
+  function update() {
+    var done = 0;
+    checks.forEach(function (c) {
+      var card = c.closest ? c.closest('.step') : null;
+      if (card) card.classList.toggle('is-done', !!c.checked);
+      if (c.checked) done++;
+    });
+    var total = checks.length;
+    var pct = total ? Math.round(done * 100 / total) : 0;
+    var fill = document.getElementById('barFill');
+    if (fill) fill.style.width = pct + '%';
+    var txt = document.getElementById('progressText');
+    if (txt) txt.textContent = done + ' / ' + total + ' (' + pct + '%)';
+    document.querySelectorAll('.phase').forEach(function (ph) {
+      var cs = [].slice.call(ph.querySelectorAll('.step-check'));
+      var d = cs.filter(function (c) { return c.checked; }).length;
+      var el = ph.querySelector('.phase-progress');
+      if (el && cs.length) el.textContent = d + '/' + cs.length;
+    });
+  }
+
+  function load() {
+    try {
+      var raw = localStorage.getItem(STORE);
+      if (raw) {
+        var obj = JSON.parse(raw);
+        checks.forEach(function (c) {
+          if (obj[c.getAttribute('data-id')]) c.checked = true;
+        });
+      }
+    } catch (e) {}
+    update();
+  }
+
+  function save() {
+    try {
+      var obj = {};
+      checks.forEach(function (c) { obj[c.getAttribute('data-id')] = !!c.checked; });
+      localStorage.setItem(STORE, JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  checks.forEach(function (c) {
+    c.addEventListener('change', function () { save(); update(); });
+  });
+  var rb = document.getElementById('resetBtn');
+  if (rb) {
+    rb.addEventListener('click', function () {
+      checks.forEach(function (c) { c.checked = false; });
+      try { localStorage.removeItem(STORE); } catch (e) {}
+      update();
+    });
+  }
+  load();
+})();
+</script>
+</body>
+</html>

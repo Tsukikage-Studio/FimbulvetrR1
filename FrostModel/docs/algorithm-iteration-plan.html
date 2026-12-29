@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FrostModel × Fimbulvetr — 单卡 RTX 5060 Ti 16G 算法极限迭代方案</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --bg-card: #111a2c;
+    --bg-card2: #16223a;
+    --border: #24344f;
+    --text: #dbe6f5;
+    --text-dim: #8fa3bf;
+    --accent: #4fb3ff;
+    --accent2: #7ee0d2;
+    --warn: #ffcf6e;
+    --good: #6fe08e;
+    --bad: #ff8a8a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: linear-gradient(180deg, #0b1220 0%, #0d1626 100%);
+    color: var(--text);
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    line-height: 1.7;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 40px 24px 80px; }
+  header { margin-bottom: 30px; }
+  h1 {
+    font-size: 29px; margin: 0 0 8px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { color: var(--text-dim); font-size: 14px; }
+  .chips { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip {
+    display: inline-block; padding: 4px 13px; border: 1px solid var(--border);
+    border-radius: 999px; background: var(--bg-card); color: var(--accent2); font-size: 13px;
+  }
+  .chip.warn { color: var(--warn); border-color: rgba(255,207,110,.4); }
+  h2 {
+    font-size: 21px; margin: 44px 0 14px; padding-left: 12px;
+    border-left: 4px solid var(--accent);
+  }
+  h3 { font-size: 17px; margin: 24px 0 10px; color: var(--accent2); }
+  h4 { font-size: 15px; margin: 18px 0 8px; color: var(--text); }
+  p, li { font-size: 15px; }
+  .card {
+    background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px 24px; margin: 14px 0;
+  }
+  .card.warn { border-color: rgba(255,207,110,.35); }
+  .card.good { border-color: rgba(111,224,142,.35); }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 14px; }
+  th, td { padding: 9px 11px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  th { background: var(--bg-card2); color: var(--accent); font-weight: 600; }
+  tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  td code, p code, li code, th code {
+    background: var(--bg-card2); border: 1px solid var(--border);
+    border-radius: 5px; padding: 1px 6px; font-size: 13px;
+    font-family: Consolas, "Courier New", monospace; color: var(--accent2);
+  }
+  pre {
+    background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.6;
+  }
+  pre code { background: none; border: none; padding: 0; color: var(--text); }
+  .tag { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; margin-right: 4px; white-space: nowrap; }
+  .tag.hi { background: rgba(111,224,142,.12); color: var(--good); border: 1px solid rgba(111,224,142,.4); }
+  .tag.mid { background: rgba(79,179,255,.15); color: var(--accent); border: 1px solid rgba(79,179,255,.4); }
+  .tag.low { background: rgba(255,207,110,.1); color: var(--warn); border: 1px solid rgba(255,207,110,.35); }
+  .tag.red { background: rgba(255,138,138,.1); color: var(--bad); border: 1px solid rgba(255,138,138,.35); }
+  .stat { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0; }
+  .stat .item {
+    flex: 1 1 200px; background: var(--bg-card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 13px 16px;
+  }
+  .stat .item b { display: block; font-size: 19px; color: var(--accent2); margin-bottom: 2px; }
+  .stat .item span { color: var(--text-dim); font-size: 13px; }
+  .flow {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0;
+  }
+  .flow .step {
+    background: var(--bg-card2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; font-size: 13px; color: var(--text);
+  }
+  .flow .arrow { color: var(--text-dim); font-size: 15px; }
+  ul { margin: 8px 0; padding-left: 22px; }
+  li { margin: 5px 0; }
+  .legend { color: var(--text-dim); font-size: 13px; margin: 4px 0 12px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 820px) { .two { grid-template-columns: 1fr; } }
+  .footer { margin-top: 60px; color: var(--text-dim); font-size: 12px; border-top: 1px solid var(--border); padding-top: 16px; }
+  .checklist li { list-style: none; margin-left: -18px; }
+  .checklist li::before { content: "☐ "; color: var(--accent2); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>FrostModel × Fimbulvetr — 单卡 RTX 5060 Ti 16G 算法极限迭代方案</h1>
+  <div class="sub">在唯一一张验证卡上，把「假设 → 训练 → 固定评测 → 判定 → 导出引擎对拍 → 归档」的循环压到最短 · 配套文档：<a href="roadmap.html" style="color:var(--accent)">roadmap.html</a> · <a href="../../Fimbulvetr/docs/推理架构定稿.md" style="color:var(--accent)">推理架构定稿.md</a></div>
+  <div class="chips">
+    <span class="chip">硬件：NVIDIA GeForce RTX 5060 Ti · 16311 MiB · sm_120（Blackwell）</span>
+    <span class="chip">软件：Windows · Python 3.9 · torch 2.8.0 cu128 · 无 Triton（eager）</span>
+    <span class="chip">当前权重：FrostModel-F0.1-114M</span>
+    <span class="chip warn">路线边界：32k 词表冻结 · 不做 GPU 推理后端</span>
+  </div>
+</header>
+
+<div class="stat">
+  <div class="item"><b>16 GB</b><span>显存上限（16311 MiB），单卡、实验只能串行排队</span></div>
+  <div class="item"><b>≈14.6k tok/s</b><span>114M 预训练实测记录（--noCompile，32768 tok/step）</span></div>
+  <div class="item"><b>912M / 1.63M</b><span>train / val token 数（当前只用掉 300M ≈ 33%）</span></div>
+  <div class="item"><b>val loss 4.104</b><span>best.pt（step 7999，300M tokens，114M 默认规格）</span></div>
+</div>
+
+<h2>一、目标、口径与硬约束</h2>
+
+<div class="card">
+  <h3>目标</h3>
+  <p>在这张 16G 卡上对<strong>训练/模型算法</strong>做极限迭代：单位算力时间内筛选尽可能多的有效假设，并把胜出的改动安全落到「可导出 GGUF → Fimbulvetr 引擎可加载 → numpy 对拍通过」的完整闭环里。</p>
+  <h3>硬约束（决定方案形状）</h3>
+  <ul>
+    <li><strong>单卡 16GB</strong>：一次只能跑一个实验；大模型/大 batch 必须用梯度累积或显存技巧换，实验按队列串行、长任务过夜。</li>
+    <li><strong>数据天花板 912M tokens</strong>：114M 模型按 Chinchilla 20× 需要 ≈2.28B tokens，现有数据只够 0.4 个 Chinchilla 周期；迭代实验必须做「缩预算快筛」，否则单个实验耗 10h 以上无法滚雪球。</li>
+    <li><strong>Windows 无 Triton</strong>：<code>torch.compile</code> 不可用，train/sft/dpo 走 eager（<code>src/compileUtil.py</code> 自动回退）；这是第一优先级要撬动的吞吐杠杆。</li>
+    <li><strong>引擎契约不可破</strong>：词表 32k 冻结；任何模型结构/元数据改动必须同步 <code>exportGguf.py</code>、<code>makeTestGguf.py</code>、<code>Fimbulvetr/src/model.cpp</code>、<code>bench/parity.py</code>；非目标项（128K 词表、FP8、DSA/CSA/HCA/mHC、GPU 后端、AVX-512、其余 K-quant）不进入迭代池。</li>
+    <li><strong>归一化评测口径</strong>：主判定指标 = <code>evalModel.py --mode ppl</code> 的确定性全量 val 困惑度（1.63M tokens 非重叠窗口）；辅助指标 = 固定 prompt 贪心生成、lm-eval（ceval 子集）、推理端引擎 bench。所有对比按<strong>相同 token 预算</strong>，不按步数。</li>
+  </ul>
+</div>
+
+<h2>二、定位与边界：极限训练 vs DeepSeek / GLM</h2>
+
+<div class="card warn">
+  <h3>结论先行</h3>
+  <p><strong>按绝对能力比，不在一个数量级，不是同一维度的竞争。</strong>单卡 16G 极限训练（114M–460M 参数、0.9B–几十 B tokens）的上限是「端侧小模型 / 算法自证」，与 DeepSeek V4、GLM-4.7 前沿模型差 <strong>3–5 个数量级算力、2–3 个数量级参数、3–4 个数量级数据</strong>。单卡极限训练真正能对标的是：<strong>算法效率（同算力 / 同 token 预算的 Δval loss）</strong>与<strong>端侧差异化（百 MB 权重、纯 CPU 200+ tok/s、离线零依赖）</strong>，而不是榜单分数。</p>
+</div>
+
+<h3>2.1 量级对比（优化后按 15 TFLOPS 有效算力做上限估算）</h3>
+<p class="legend">当前引擎实测 14.6k tok/s × 6×114.25M ≈ 10 TFLOPS 有效；即便按 15 TFLOPS 持续跑换算「本卡等效时长」。DS / GLM 数据取自官方模型卡与公开技术报告（2026-12 口径）；标注「估」的为按公开参数量/常见训练量估算。</p>
+<table>
+  <tr><th>模型</th><th>参数（总 / 激活）</th><th>预训练数据</th><th>估算训练算力</th><th>本卡等效时长</th><th>备注</th></tr>
+  <tr><td>我们当前（F0.1-114M）</td><td>114M / 114M</td><td>0.3B（数据池 0.9B）</td><td>≈2.1e17 FLOPs</td><td>≈4–6 小时</td><td>val 4.104（实测）</td></tr>
+  <tr><td><strong>本卡极限 · 连跑 1 个月</strong></td><td>114M–460M</td><td>0.9B–57B（受数据与容量限制）</td><td>≈3.9e19 FLOPs</td><td>1 个月</td><td>16GB 显存墙；数据池仅 0.9B 时实际先撞数据墙</td></tr>
+  <tr><td>GPT-2 small（2019 参照）</td><td>124M / 124M</td><td>≈10B</td><td>≈7.4e18</td><td>≈6 天</td><td>小模型能力天花板参照</td></tr>
+  <tr><td>Qwen2.5-0.5B</td><td>0.49B / 0.49B</td><td>18T</td><td>≈5.3e22</td><td>≈112 年</td><td>0.5B 级已需万亿 token 级数据</td></tr>
+  <tr><td>GLM-4-9B</td><td>9.4B / 9.4B</td><td>10T</td><td>≈5.6e23</td><td>≈1,200 年</td><td>BF16 权重约 18GB，单卡已装不下</td></tr>
+  <tr><td>GLM-4.7-Flash</td><td>30B / 3B</td><td>未披露（按 20T 估）</td><td>≈3.6e23（估）</td><td>≈760 年（估）</td><td>总参 30B，BF16 权重约 60GB</td></tr>
+  <tr><td>GLM-4.5 / 4.7</td><td>355B / 32B</td><td>23T+</td><td>≈4.4e24</td><td>≈9,300 年</td><td>Muon、QK-Norm、160+1 专家 top-8、MTP</td></tr>
+  <tr><td>DeepSeek-V3</td><td>671B / 37B</td><td>14.8T</td><td>≈3.3e24（2.788M H800 GPU 小时）</td><td>≈7,000 年</td><td>训练成本约 $5.6M</td></tr>
+  <tr><td>DeepSeek-V4-Pro</td><td>1.6T / 49B</td><td>未披露</td><td>≥1e24–1e25 量级</td><td>≥1 万年</td><td>CSA+HCA、mHC、Muon、1M 上下文；FP8 权重约 1.6TB</td></tr>
+</table>
+<ul>
+  <li><strong>理论峰值也救不了</strong>：即便按消费卡 BF16 理论峰值（约 10² TFLOPS）连续跑一年也只有约 3.2e21 FLOPs，是 DS-V3 训练量的 <strong>约 1/1000</strong>。</li>
+  <li><strong>成本对比</strong>：本卡连跑一个月电费约百元人民币级；DS-V3 训练约 $5.6M，差 5 个数量级。显存方面 DS-V4-Pro 仅 FP8 权重就约 1.6TB（16GB 的 100 倍），全参 AdamW 状态约 25TB。</li>
+</ul>
+
+<h3>2.2 数据与容量墙：不是算力不够，是数据 + 容量不够</h3>
+<div class="card">
+  <ul>
+    <li>114M 按 Chinchilla 20× 只需 2.28B tokens：现成 912M 数据只够 <strong>0.4 个周期</strong>；按优化后 21.9k tok/s，跑完 912M 只要 <strong>约 11.6 小时</strong>——时间不是限制，<strong>0.9B 数据池与 114M 的参数容量才是</strong>。</li>
+    <li>要把卡用到「极限」，必须先扩数据（现有下载管线只有 2.9GB 原始语料，需重新拉数据到 10B+ tokens）并把模型做大到 300m-deep / 460M MoE（16GB 刚好能扛）。</li>
+    <li>对比：GLM / DS 用的是 <strong>10T–23T+ tokens</strong>（我们 0.9B 的 1 万–2.5 万倍）+ 多阶段 SFT / RL；我们 SFT 只有约 70k 对、DPO 1k 对，<strong>没有 RL 阶段</strong>。</li>
+  </ul>
+</div>
+
+<h3>2.3 架构与算法路线对照：我们是在「跟练」DS / GLM 上一代配方</h3>
+<table>
+  <tr><th>维度</th><th>DeepSeek-V3</th><th>DeepSeek-V4</th><th>GLM-4.5 / 4.7</th><th>我们现状 / 计划</th></tr>
+  <tr><td>注意力</td><td>MLA</td><td>CSA + HCA（1M ctx）</td><td>GQA full attention</td><td><code>frostmol</code> GQA 已跑通；MLA 引擎侧已实现、训练侧待写</td></tr>
+  <tr><td>FFN</td><td>MoE 256 + 1 共享，top-8</td><td>DeepSeekMoE + MTP</td><td>MoE 160 + 1 共享，top-8</td><td>引擎支持 MLA+MoE；训练侧待写；当前稠密</td></tr>
+  <tr><td>归一化 / 残差</td><td>RMSNorm</td><td>mHC</td><td>QK-Norm</td><td>QK-RMSNorm 已支持（300m-deep）</td></tr>
+  <tr><td>优化器</td><td>AdamW 类</td><td>Muon</td><td>Muon</td><td>AdamW；Muon 是 P2 可选项</td></tr>
+  <tr><td>MTP</td><td>有</td><td>有</td><td>有（MoE MTP 层）</td><td>P2 可选项；引擎尚未支持推理侧</td></tr>
+  <tr><td>数据 / 后训练</td><td>14.8T；轻 RL</td><td>万亿级+；多模式 Think + RL、Agent</td><td>23T+；RL（Reasoning / Code / Agent）</td><td>0.912B；SFT + DPO，无 RL</td></tr>
+  <tr><td>路线边界</td><td>—</td><td>CSA / HCA / mHC 正好写在本方案定稿的<strong>非目标</strong>里</td><td>—</td><td>路线定格在 V3 / GLM-4.5 这一代</td></tr>
+</table>
+<p class="legend">正确的对比方式：不是「能不能赢 DS / GLM」，而是把它们论文里的配方当候选池，在 114M–460M 小尺度上做严格 A/B（MLA vs GQA、MoE vs dense、QK-Norm、Muon vs AdamW、路由均衡、MTP 等），看同 token 预算的 Δval loss。单卡实验的意义是验证「算法是否有效」，不是复刻「能力有多大」。</p>
+
+<h3>2.4 极限训练后的能力天花板</h3>
+<table>
+  <tr><th>能力</th><th>本卡极限（114M，0.9B–10B tokens，配方优化后）</th><th>DS V4 / GLM-4.7 前沿</th></tr>
+  <tr><td>中文短对话 / 闲聊</td><td>✅ 成句流畅</td><td>✅ 全面</td></tr>
+  <tr><td>游戏攻略域 QA</td><td>✅ 领域内好用（约 12% 领域语料）</td><td>✅</td></tr>
+  <tr><td>简单指令 / 格式跟随</td><td>⚠️ 有限，短模板可以</td><td>✅</td></tr>
+  <tr><td>事实问答 / 长文档 / 代码</td><td>❌ 不可靠</td><td>✅ MMLU-Pro 80%+、GPQA 75–84%</td></tr>
+  <tr><td>数学 / 复杂推理</td><td>❌ 基本不能（GSM8K、AIME 级别≈0）</td><td>✅ AIME 85–92%</td></tr>
+  <tr><td>代码 / Agent 工具调用</td><td>❌ HumanEval≈0</td><td>✅ SWE-bench 70%+、1M / 200K 上下文</td></tr>
+  <tr><td>预期定位</td><td><strong>2019 年 GPT-2 small 中文版 / 端侧领域小助手 / 技术自证</strong></td><td>通用生产力前沿</td></tr>
+</table>
+<p class="legend">量级估算（需实测校准）：把 912M 全量跑 1–3 epoch + Tier 0 配方（lr / 调度 / seq2048 / QK-Norm / 数据配方），114M 的 val loss 大致从 4.104 降到 3.4–3.7 附近，已接近 114M 容量的真实天花板；再堆 token 边际收益很小（要提档必须加参数 + 扩数据，而不是堆时长）。</p>
+
+<h3>2.5 想真「对标 GLM / DS 能力」，只有三条现实路径</h3>
+<div class="card">
+  <ol>
+    <li><strong>单卡极限（本方案路线）</strong>：做出可交付的差异化产品——端侧离线小助手（权重 60–300MB 量化、纯 CPU 200–400 tok/s、零外部依赖、可进游戏 / 嵌入式 / 离线 NPC）。这是云端 API 覆盖不到的生态位，也是论文 / 专利 / 教学自证的价值所在。</li>
+    <li><strong>换算力</strong>：从零追 GLM-4.7-Flash 级（30B-A3B，估算约 760 年级算力），即便租 8×H800（约为本卡 200×）也要约 3.6 年，不现实；前沿是数千到数万卡级。8 卡级现实做法是 7B 以下的继续预训练 / 全参 SFT / LoRA，而不是从零预训练。</li>
+    <li><strong>借基座 / 蒸馏（roadmap 阶段② 思路）</strong>：开源基座继续预训练 + LoRA / 8-bit 优化器 + SFT / RL，或直接用教师模型蒸馏；甚至直接部署开源量化权重（16GB 卡跑 Q4 的 9B–14B 级模型可行）。能力立刻高出自训 114M 两三个数量级，代价是牺牲「从零全链路自研」的叙事。</li>
+  </ol>
+</div>
+
+<p class="legend">资料来源与口径：DeepSeek-V4 模型卡（2026-04 发布：Pro 1.6T/49B、Flash 285B/13B，CSA+HCA、mHC、Muon、MTP、1M 上下文）；DeepSeek-V3（671B/37B、14.8T tokens、2.788M H800 GPU 小时）；GLM-4.5 技术报告（355B/32B、23T tokens、Muon、QK-Norm、160+1 专家 top-8、MTP）；GLM-4.7 官方规格（355B/32B）与 GLM-4.7-Flash（30B-A3B）。本卡等效时长按 15 TFLOPS 有效算力换算，仅作量级示意。</p>
+
+<h2>三、现状体检（基线数字与瓶颈）</h2>
+
+<div class="two">
+  <div class="card">
+    <h3>基线资产（仓库实测）</h3>
+    <table>
+      <tr><th>项</th><th>当前值</th></tr>
+      <tr><td>预训练</td><td>114M（12L / d=768 / 12 头 / 4 KV / FFN 2560 / ctx 2048 / 32k 词表，共享词嵌入）</td></tr>
+      <tr><td>已训预算</td><td>300M tokens（step 9154），best val 4.104 @ step 7999</td></tr>
+      <tr><td>数据</td><td>912.0M train（通用 863.1M + 游戏 48.9M）+ 1.63M val；游戏 QA 3 轮重放</td></tr>
+      <tr><td>SFT</td><td>约 70k 对（alpaca ≤40k + game ≤30k），2 epoch，<code>sft.pt</code> step 8160</td></tr>
+      <tr><td>DPO</td><td>1000 偏好对，β=0.1，<code>dpo.pt</code> step 60</td></tr>
+      <tr><td>导出</td><td>f32 / f16 / q8_0 / q4_0 / q4_k 已支持；仅 <code>frostmol</code> 架构可导出</td></tr>
+      <tr><td>引擎</td><td><code>frostmol</code>（GQA）与 <code>fimbulvetr</code>（MLA+MoE，tiny 夹具+对拍已通）已支持</td></tr>
+      <tr><td>吞吐</td><td>≈14.6k tok/s（<code>--noCompile</code>，32768 tok/step ≈ 2.2 s/step）</td></tr>
+    </table>
+  </div>
+  <div class="card warn">
+    <h3>要解决的 8 个瓶颈</h3>
+    <ol>
+      <li><strong>Eager 执行</strong>：Windows 缺 Triton，<code>torch.compile</code> 用不上（代码注释口径 15–30% 潜在收益）。</li>
+      <li><strong>评测噪声大</strong>：<code>train.py</code> 的 <code>evalLoss</code> 每次随机抽 8×4×1024≈32k tokens，难以判定小幅改动；确定性 canonical eval（<code>evalModel.py</code>）还没接进训练循环。</li>
+      <li><strong>没有实验基础设施</strong>：<code>PRESETS</code> 写死在 <code>src/model.py</code>，无配置覆盖、无实验目录、无结果登记，改一个超参就要改代码。</li>
+      <li><strong>lm_head 全量 logits 开销</strong>：4096 tok/microstep 时 fp32 logits 524MB，<code>logits.float()</code> + cross_entropy 再吃约 0.5–1GB，带宽与显存双浪费。</li>
+      <li><strong>上下文未吃满</strong>：<code>ctxLen=2048</code> 但预训练 <code>seqLen=1024</code>；SFT <code>maxPrompt 512 + maxReply 768 = 1280 &gt; seqLen 1024</code> 会静默跳过部分样本。</li>
+      <li><strong>数据只用了 1/3</strong>：300M / 912M；多 epoch 与配方（游戏占比、重放轮数）未系统扫。</li>
+      <li><strong>数据加载同步阻塞</strong>：<code>BinDataset.sampleBatch</code> 每个 microstep 在主线程做 numpy gather + 同步 H2D，无 pinned memory / 预取。</li>
+      <li><strong>P2 架构迭代未成形</strong>：训练侧没有 MLA/MoE 实现，<code>exportGguf.py</code> 只认 <code>frostmol</code>；<code>fimbulvetr</code> 架构目前只有 tiny 夹具验证。</li>
+    </ol>
+  </div>
+</div>
+
+<h2>四、迭代飞轮与两张硬账</h2>
+
+<h3>4.1 单次迭代的固定回路</h3>
+<div class="card">
+  <div class="flow">
+    <span class="step">① 写下假设 + 预注册验收指标</span><span class="arrow">→</span>
+    <span class="step">② 配置覆盖（不改主线代码）</span><span class="arrow">→</span>
+    <span class="step">③ 训练到固定 token 预算</span><span class="arrow">→</span>
+    <span class="step">④ 固定评测：canonical val NLL + gen</span><span class="arrow">→</span>
+    <span class="step">⑤ 对比噪声底 2σ 判定</span><span class="arrow">→</span>
+    <span class="step">⑥ 架构改动：导出 GGUF + parity + bench</span><span class="arrow">→</span>
+    <span class="step">⑦ 归档 experiments/&lt;id&gt;/</span>
+  </div>
+  <p class="legend">铁律：一次只改一个变量；判定按 token 预算对齐；结论写入登记表；被否掉的假设也归档（避免重复踩坑）。</p>
+</div>
+
+<h3>4.2 时间账（按实测吞吐外推）</h3>
+<table>
+  <tr><th>训练 token 预算</th><th>@14.6k tok/s（当前）</th><th>@20k tok/s（提速目标）</th><th>典型用途</th></tr>
+  <tr><td>30M</td><td>≈0.57 h</td><td>≈0.42 h</td><td>同架构缩预算快筛（单个假设 30–40 分钟出结果）</td></tr>
+  <tr><td>100M</td><td>≈1.90 h</td><td>≈1.39 h</td><td>中试 A/B 单组（推荐标准对比预算）</td></tr>
+  <tr><td>300M</td><td>≈5.71 h</td><td>≈4.17 h</td><td>确认档（等于当前已训预算，结果可直接对 4.104）</td></tr>
+  <tr><td>912M</td><td>≈17.35 h</td><td>≈12.67 h</td><td>一轮全量数据 epoch</td></tr>
+  <tr><td>2.28B</td><td>≈43.4 h</td><td>≈31.7 h</td><td>114M Chinchilla 20× 完整预算</td></tr>
+</table>
+<p class="legend">换算基准：14.6k tok/s × 3600 = 52.56M tok/h；20k tok/s = 72M tok/h。实际以 100 步基准脚本复测为准，含 eval/checkpoint I/O 后略低。</p>
+
+<h3>4.3 显存账（16,311 MiB 能不能装下）</h3>
+<table>
+  <tr><th>规模</th><th>权重 + AdamW 状态 + 梯度（≈16 B/param）</th><th>激活（4096 tok/微步，粗估）</th><th>结论</th></tr>
+  <tr><td>114M（default）</td><td>≈1.8 GB（ckpt 文件实测 1.37GB 不含梯度，吻合）</td><td>≈1–2 GB</td><td>🟢 富余；可加大 microBatch 或 <code>--seqLen 2048</code>；峰值约 4GB</td></tr>
+  <tr><td>301M（300m-deep）</td><td>≈4.8 GB</td><td>≈1.5–3 GB</td><td>🟢 可行（microBatch 2–4，必要时梯度检查点）</td></tr>
+  <tr><td>460M（dense 或 MoE 总参）</td><td>≈7.4 GB</td><td>≈2–4 GB</td><td>🟡 可行但紧（microBatch 2 + 检查点，避开 logits 峰值）</td></tr>
+  <tr><td>1.5B（roadmap 阶段②）</td><td>≈24 GB</td><td>—</td><td>🔴 单卡全参 AdamW 不可行 → LoRA / 8-bit 优化器 / 冻结基座</td></tr>
+</table>
+<p class="legend">激活与序列长度、microBatch 成正比，并包含 lm_head 的 logits/CE 开销（4096 tok × 32k 词表 fp32 约 524MB，加上 <code>logits.float()</code> 与 CE 中间量再约 0.5–1GB）。用分块交叉熵可把这块压到几十 MB。表中为估算，实施第一阶段用 <code>torch.cuda.max_memory_allocated()</code> 实测校准。</p>
+
+<h2>五、第一步：把单卡吞吐抬到极限（所有算法的乘数）</h2>
+
+<div class="card good">
+  <h3>提速清单（按 ROI 排序）</h3>
+  <table>
+    <tr><th>#</th><th>动作</th><th>怎么做</th><th>预估收益</th><th>风险/备注</th></tr>
+    <tr>
+      <td>1</td><td><strong>WSL2 + torch.compile</strong></td>
+      <td>WSL2 Ubuntu 建 Linux venv，装 torch 2.8.0 cu128 + Triton，训练脚本直接复用（<code>compileUtil.py</code> 会自动启用）；数据放 ext4 或拷贝一份避免 <code>/mnt/d</code> I/O 慢</td>
+      <td>+15–30%（代码注释口径）</td>
+      <td>🟡 需要迁移环境；与 Windows 产物/路径解耦，权重与 <code>data/tokens</code> 可直接拷</td>
+    </tr>
+    <tr>
+      <td>2</td><td><strong>分块交叉熵</strong></td>
+      <td>按 token 维分块算 logits + loss（<code>chunk_size</code> 1024），避免一次性 524MB fp32 logits 与中间量；数值与全量 CE 对拍</td>
+      <td>省显存 ~1GB、减少带宽，可放大 microBatch</td>
+      <td>🟢 无结构变化，不改 GGUF；需 selfTest 对拍 loss 差 &lt;1e-4</td>
+    </tr>
+    <tr>
+      <td>3</td><td><strong>pinned memory + 异步预取</strong></td>
+      <td><code>BinDataset</code> 增加 pinned 缓冲与后台线程预取下个 microstep</td>
+      <td>消除每步 ~0.1–0.3s 的主线程等待（占 2.2s/step 的 5–15%）</td>
+      <td>🟢 低风险，先 profile 确认 H2D 占比</td>
+    </tr>
+    <tr>
+      <td>4</td><td><strong>seqLen 2048 + microBatch 2</strong></td>
+      <td>同样 4096 tok/microstep，但注意力更长、算术强度更高，且直接训练到 ctx 上限；<code>train.py</code> 已支持 <code>--seqLen</code></td>
+      <td>吞吐 + 长上下文能力；显存略增</td>
+      <td>🟢 评估时同样用 2048 窗口做可比对照（或两口径都报）</td>
+    </tr>
+    <tr>
+      <td>5</td><td><strong>降 eval/ckpt 摩擦</strong></td>
+      <td><code>evalEvery=500</code> 改固定窗口快速评（≤64k tokens）；ckpt 写盘与训练错峰/仅在整点保存</td>
+      <td>省时间与 I/O 抖动</td>
+      <td>🟢 需先实现固定评测窗口（见第六节）</td>
+    </tr>
+  </table>
+  <p><strong>验收目标</strong>：114M 预训练 ≥20k tok/s（+30% 以上），300m-deep 按 params 比例约 5.5k → ≥7.5k tok/s（估算）；每次基准同时记录峰值显存。基准脚本在 100 步后取 <code>tok/s</code> 中位数，禁止边跑边看单步波动下结论。</p>
+</div>
+
+<h2>六、实验平台化：让每次迭代可跑、可复现、可比较</h2>
+
+<div class="two">
+  <div class="card">
+    <h3>最小改造清单</h3>
+    <ul>
+      <li><strong>配置覆盖</strong>：<code>train.py</code> 增加 <code>--override key=value</code>（或 <code>--configJson</code>），统一作用于 <code>ModelConfig</code> / 训练超参 / preset；新增字段必须有默认值，保证旧 checkpoint 仍可 <code>ModelConfig(**ck["config"])</code> 加载。</li>
+      <li><strong>实验运行器</strong>：新增 <code>FrostModel/experiments/runExp.py</code>（本地 Python，无外部依赖）：接收 expId → 写 <code>experiments/&lt;id&gt;/config.json</code> + git hash + 启动训练 → 固定评测 → 写 <code>metrics.jsonl</code> / <code>eval.json</code> → 架构类改动自动跑 <code>exportGguf.py</code> + Fimbulvetr <code>parity.py</code>/<code>host_selftest</code>/<code>bench.py</code>。</li>
+      <li><strong>固定评测接进训练</strong>：<code>evalLoss</code> 从随机抽样改为 val.bin 固定非重叠窗口子集（如前 64 个窗口 ≈65k tokens 快速档），最终结果用 <code>evalModel.py --mode ppl</code> 全量 1.63M tokens 复核，日志标注口径避免混比。</li>
+      <li><strong>结果登记</strong>：JSONL 一行一个实验：expId / 假设 / 改动文件 / config / seed / tokens / val_nll / ppl / tok_s / peak_vram / parity_maxAbs / bench_tok_s / 结论。</li>
+      <li><strong>目录隔离</strong>：实验 checkpoint 只写 <code>experiments/&lt;id&gt;/checkpoints/</code>，不覆盖主线 <code>checkpoints/</code>（当前 <code>best.pt/final.pt/sft.pt/dpo.pt</code> 保留作对照）。</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3>评测与判定协议</h3>
+    <ul>
+      <li><strong>噪声底先测</strong>：同一配置 3 个 seed 各跑 30M tokens（各 ≈35 分钟），得到 val NLL 标准差 σ；之后任何改动 ΔNLL 超过 2σ 才算胜出，接近 2σ 的候选补 1 个 seed 或加长到 100M 预算。</li>
+      <li><strong>三档预算</strong>：<br>
+        ① 快筛：114M × 30M tokens（≈0.5–0.6h）——大批量扫超参；<br>
+        ② 中试：114M × 100M tokens（≈1.4–1.9h）——标准 A/B；<br>
+        ③ 确认：300M / 912M tokens（≈4–17h）——组合配方与最终重训。</li>
+      <li><strong>不要另造过小 proxy</strong>：32k 词表 + d=768 的 tied embedding 就占 24.6M 参数（占 114M 的 21.5%），10–30M 级 proxy 会被词表主导、结论迁移性差；用「同架构缩 token 预算」做快筛更可靠。</li>
+      <li><strong>定性抽样</strong>：每档评测附 <code>evalModel.py --mode gen</code> 固定 3 条 prompt 贪心输出；大改动（架构/对齐）加跑 ceval 子集。</li>
+      <li><strong>数据防泄漏/过拟合</strong>：val.bin 只做决策指标，不拿 val 训练；对同一改动反复看 val 不重复调参；重大版本用 lm-eval 公共题复核。</li>
+    </ul>
+  </div>
+</div>
+
+<h2>七、算法迭代候选池（按 ROI 排序）</h2>
+
+<h3>6.1 Tier 0 — 零契约改动，立即可跑（先吃低垂果实）</h3>
+<table>
+  <tr><th>方向</th><th>假设 / 做法</th><th>改动点</th><th>预算/成本（优化前→优化后）</th><th>判定指标</th><th>风险</th></tr>
+  <tr>
+    <td><strong>数据用量与配方</strong></td>
+    <td>当前仅用 300M/912M；把全量 912M 跑完 + 控制游戏占比/重放轮数/重复 epoch；数据是 roadmap 判断的 70% 差距来源</td>
+    <td><code>train.py</code> 采样/多 epoch 支持、<code>prepareData.py</code> 参数复核；数据本身已就绪</td>
+    <td>快筛 30M；中试 100M；确认 912M（≈12.7–17.4h）</td>
+    <td>canonical val NLL；按 token 对齐比较（同 token 不同配方的收益）</td>
+    <td>🟢 低</td>
+  </tr>
+  <tr>
+    <td><strong>学习率/调度/正则</strong></td>
+    <td>lr 8e-4、warmup 300、余弦退火、wd 0.1、clip 1.0 是首版默认值，未扫过；试 lr 4e-4/8e-4/1.2e-3、WSD 调度、minLr、betas</td>
+    <td><code>train.py</code> 已暴露大部分参数，仅 schedule 选项需小改；加 <code>--override</code> 后零代码改动</td>
+    <td>每组 30M 快筛（0.4–0.6h）→ 最优 100M 中试</td>
+    <td>val NLL（同 token）；训练 loss 稳定性/NaN</td>
+    <td>🟢 低</td>
+  </tr>
+  <tr>
+    <td><strong>seqLen 2048 + RoPE θ</strong></td>
+    <td>当前训练 seqLen=1024 但模型 ctxLen=2048；长上下文 + ropeTheta 10000→50000 观察长文 ppl 与短 ppl 是否掉点</td>
+    <td><code>train.py --seqLen 2048</code>（已支持）+ 配置改 <code>ropeTheta</code>；GGUF 已写 <code>frostmol.rope.freq_base</code>，引擎无需改</td>
+    <td>100M 中试（≈1.4–1.9h）</td>
+    <td>val NLL（2048 窗口口径）+ 短文生成质量</td>
+    <td>🟢 低</td>
+  </tr>
+  <tr>
+    <td><strong>QK-RMSNorm A/B</strong></td>
+    <td>114M 尺度加 <code>qkNorm=True</code>，验证训练稳定性与是否允许更高 lr；300m-deep 已内建该能力</td>
+    <td>只需在 <code>PRESETS</code> 加一个 qkNorm 预设；导出器、引擎、<code>parity.py</code> 均已支持（老 checkpoint 兼容）</td>
+    <td>30M 快筛 + 100M 中试（×2 组）</td>
+    <td>val NLL；高 lr 下是否发散</td>
+    <td>🟢 低</td>
+  </tr>
+  <tr>
+    <td><strong>GQA 比例 / 深宽比</strong></td>
+    <td>nHeadKv 4→2/1（减 KV cache，利于 CPU 推理带宽）、层数/宽度/FFN 比例（如 16L×640 等）在等参数量下的质量</td>
+    <td>新增 <code>PRESETS</code>；导出器按 cfg 动态写元数据；引擎按 GGUF 加载天然支持；建议为新形状跑一次 fixture 冒烟</td>
+    <td>30M 快筛扫形状 → 最优 100M 中试</td>
+    <td>val NLL（同 token）+ 引擎解码 tok/s（KV 越小越快）</td>
+    <td>🟡 中低（改形状要确认导出/引擎维度校验）</td>
+  </tr>
+  <tr>
+    <td><strong>优化器变体</strong></td>
+    <td>试 Muon（2D 权重用 Muon、其余 AdamW，P2 可选项）、更低显存优化器换大 batch；AdamW β2=0.99 等</td>
+    <td>自写轻量优化器模块或配置文件切换；不影响 GGUF/引擎</td>
+    <td>100M 中试 ×2 seeds（≈3–4h/候选）</td>
+    <td>val NLL；每步耗时</td>
+    <td>🟡 中（需正确实现与稳定性监控）</td>
+  </tr>
+  <tr>
+    <td><strong>权重绑定策略</strong></td>
+    <td>tied vs untied lm_head（114M 多 24.6M 参数）；小模型 untied 可能解耦表征提升 ppl，也可能更易过拟合</td>
+    <td><code>model.py</code> 加开关；<code>exportGguf.py</code> 增写 <code>output.weight</code>（引擎 <code>model.cpp</code> 已支持 untied，读 <code>hasTensor("output.weight")</code>）；<code>parity.py</code> 补对照</td>
+    <td>100M 中试（≈1.4–1.9h）</td>
+    <td>val NLL + 引擎加载一致性</td>
+    <td>🟡 中（碰 GGUF 契约，走完整对拍）</td>
+  </tr>
+</table>
+
+<h3>6.2 Tier 1 — 架构改动，需同步 GGUF / 导出 / 引擎 / 对拍（P2 主战场）</h3>
+<table>
+  <tr><th>方向</th><th>假设 / 做法</th><th>改动点</th><th>预算/成本</th><th>判定指标</th><th>风险</th></tr>
+  <tr>
+    <td><strong>MLA + MoE 训练侧实现（P2 待验项）</strong></td>
+    <td>补齐路线定稿 P2 剩余验收：训练侧按 <code>fimbulvetr</code> 契约实现 MLA（q_a/q_a_norm/q_b、kv_a_mqa/kv_a_norm/kv_b、<code>q_lora_rank</code>/<code>kv_lora_rank</code>）与 MoE（router softmax→top-k→归一化、shared expert、<code>leading_dense_block_count</code> 稠密层）；~114M/460M 档做 dense vs MoE A/B（460M 是定稿明确验收项）</td>
+    <td><code>src/model.py</code> 新增 MLA/MoE 模块与配置字段；<code>exportGguf.py</code> 增 <code>--arch fimbulvetr</code> 分支与 3D 专家张量打包（<code>ggufWriter.py</code>）；数值对齐用现成 <code>makeTestGguf.py --arch fimbulvetr</code> 夹具 + <code>bench/parity.py</code>（numpy 参考已就绪）；引擎代码不用改</td>
+    <td>开发 2–4 天；先 tiny 数值对齐（<1e-3），再 114M×100M 中试，最后 460M dense vs MoE（显存 ≈10–12GB，需 microBatch 2/检查点）</td>
+    <td>val NLL（等激活/等总参口径分别报告）、<code>fvExpertLoads</code> 路由均衡、引擎 parity 与 decode tok/s</td>
+    <td>🔴 高（架构+契约双改，必须夹具对拍先行）</td>
+  </tr>
+  <tr>
+    <td><strong>MoE 细粒度设计</strong></td>
+    <td>专家数 / 专家 FFN 宽 / top-k / shared 专家数 / 前若干层稠密的比例；验证负载均衡与质量</td>
+    <td>配置层参数（依赖上一项实现）；引擎已暴露 <code>fvExpertLoads</code> 统计</td>
+    <td>快筛 30M→100M 中试</td>
+    <td>val NLL + 专家负载分布 + 推理 tok/s（激活参数越少，CPU 越快）</td>
+    <td>🔴 高（依赖 MLA/MoE 基础实现）</td>
+  </tr>
+  <tr>
+    <td><strong>量化感知训练（QAT）</strong></td>
+    <td>把 <code>quant.h</code>/<code>ggufWriter.py</code> 的 Q4_0 / Q4_K / Q8_0 伪量化引入 SFT 或短续训，缩小 PTQ 掉点</td>
+    <td>训练侧新增量化模拟模块（STE），与导出公式逐位对拍；不改引擎</td>
+    <td>120M 级 SFT 级预算（≈0.5–2h/组）</td>
+    <td>Q4_0/Q4_K 导出后 val NLL 与生成质量 vs 非 QAT 的 PTQ 基线</td>
+    <td>🟡 中（公式不一致会引入系统性误差）</td>
+  </tr>
+  <tr>
+    <td><strong>MTP 头（可选，后置）</strong></td>
+    <td>为推测解码铺路的多 token 预测头（定稿列为可选项）；训练侧先验证辅助损失是否损伤主任务</td>
+    <td>训练侧新头与导出元数据；引擎侧当前无 MTP 推理实现，需先立项再投入</td>
+    <td>先只做 30M 快筛探路</td>
+    <td>主任务 val NLL 不掉点 + 辅助头准确率</td>
+    <td>🔴 高（引擎侧未支持，投入产出不确定，排最后）</td>
+  </tr>
+</table>
+
+<h3>6.3 Tier 2 — 对齐与产品化算法（结算阶段做）</h3>
+<table>
+  <tr><th>方向</th><th>做法</th><th>成本</th><th>判定指标</th></tr>
+  <tr>
+    <td><strong>SFT 配方</strong></td>
+    <td>数据配比（alpaca vs game 上限）、epoch、lr、seqLen 2048 以纳入更多长样本（当前 1280&gt;1024 会被跳过）</td>
+    <td>现文档口径约 30 分钟/轮 → 组网可小时级扫</td>
+    <td>固定 gen 输出 + ceval 子集 + SFT val loss</td>
+  </tr>
+  <tr>
+    <td><strong>DPO 变体与偏好数据</strong></td>
+    <td>偏好对从 1000 扩量；试 IPO / ORPO / SimPO、β 扫描、chosen 构造策略（参考回答 vs 重采样）</td>
+    <td>偏好生成 ~21s/20 对；单组 &lt;1h</td>
+    <td>偏好准确率 / margin + 固定 gen + lm-eval</td>
+  </tr>
+  <tr>
+    <td><strong>继续预训练大基座</strong></td>
+    <td>roadmap 阶段②（F0.3-1.5B）需 LoRA/8-bit 优化器/冻结基座；16G 卡全参 AdamW 不可行，属于规模化路线，非纯单卡算法迭代</td>
+    <td>需先解决基座与优化器显存方案</td>
+    <td>领域 ppl + lm-eval</td>
+  </tr>
+</table>
+
+<h2>八、16GB 单卡上的可行配置速查</h2>
+<table>
+  <tr><th>目标</th><th>推荐配置</th><th>microBatch × seqLen × gradAccum</th><th>tokens/step</th><th>备注</th></tr>
+  <tr><td>114M 吞吐最大化</td><td>默认 12L/768，分块 CE，seqlen 2048</td><td>4 × 2048 × 4（或 8×1024×4）</td><td>32768</td><td>显存 ~4GB，优先提吞吐再谈结构</td></tr>
+  <tr><td>114M 快筛</td><td>同上，短预算</td><td>4 × 1024 × 8</td><td>32768</td><td>30M tokens ≈ 900 步</td></tr>
+  <tr><td>300m-deep</td><td>32L/768/FFN3072/QK-Norm（已有 preset）</td><td>2 × 1024 × 16（或 2×2048×8）</td><td>32768</td><td>显存 ~7–9GB；需先跑导出/parity 冒烟</td></tr>
+  <tr><td>460M MoE A/B</td><td><code>fimbulvetr</code> 架构实现后</td><td>2 × 1024 × 16，梯度检查点开</td><td>32768</td><td>显存估算 10–12GB，先 OOM 冒烟再排长任务</td></tr>
+  <tr><td>1.5B 基座</td><td>LoRA / 8-bit 优化器 / 冻结大部分层</td><td>视方案</td><td>—</td><td>非当前轮次范围</td></tr>
+</table>
+
+<h2>九、六周执行排期（可按实际结果伸缩）</h2>
+<table>
+  <tr><th>阶段</th><th>天数</th><th>任务</th><th>交付物 / 过门条件</th></tr>
+  <tr>
+    <td><span class="tag mid">S0 基线</span></td><td>D0–D2</td>
+    <td>固化基线：跑 canonical ppl/gen（best/final/sft/dpo）、导出 GGUF + parity/bench、记录 git hash；写 100 步吞吐基准；3 seed × 30M tokens 测噪声底 σ</td>
+    <td>基线报告 JSON；σ 数值；判定阈值（ΔNLL &gt; 2σ）</td>
+  </tr>
+  <tr>
+    <td><span class="tag mid">S1 提速</span></td><td>D3–D7</td>
+    <td>落地 WSL2+torch.compile（或至少分块 CE + pinned 预取 + seqLen 2048 对比）；profile step 时间构成</td>
+    <td>114M ≥20k tok/s（+30%），峰值显存记录；吞吐基准进脚本</td>
+  </tr>
+  <tr>
+    <td><span class="tag mid">S2 平台+快筛</span></td><td>W2</td>
+    <td>加 <code>--override</code> / 实验运行器 / 固定评测窗口 / 结果登记；Tier 0 超参扫描（lr、schedule、wd、θ+seqLen、qkNorm）</td>
+    <td>候选短名单（每项 30M 快筛）→ 最优 3–5 项 100M 中试</td>
+  </tr>
+  <tr>
+    <td><span class="tag mid">S3 配方定型</span></td><td>W3</td>
+    <td>Tier 0 的 GQA/形状/数据配方多 epoch 中试；锁定组合配方</td>
+    <td>组合配方 300M 确认（可与 4.104 直接对比）</td>
+  </tr>
+  <tr>
+    <td><span class="tag hi">S4 全量重训</span></td><td>W3–W4</td>
+    <td>用胜出配方跑 912M tokens 全量预训练（过夜/周末连续跑）→ SFT → DPO → 导出 GGUF → 引擎 regression</td>
+    <td>新主线权重 + 导出 + 评测报告；引擎 parity/bench/CI 全绿</td>
+  </tr>
+  <tr>
+    <td><span class="tag hi">S5 架构迭代</span></td><td>W4–W6</td>
+    <td>Tier 1：训练侧 MLA+MoE 实现 → tiny 夹具数值对齐 → 114M 中试 → 460M dense vs MoE A/B；QAT 排在空档或下一轮</td>
+    <td>P2 验收项闭环；产出是否替换主线或保留分支的决策</td>
+  </tr>
+  <tr>
+    <td><span class="tag low">S6 收口</span></td><td>W6 末</td>
+    <td>合并最优改动、更新 fixtures/parity/benchmark 基线/文档；复盘失败假设；排下一轮问题列表</td>
+    <td>新基线 + 实验库归档 + 下一轮假设列表</td>
+  </tr>
+</table>
+<p class="legend">排期假设：114M 中试 1.4–1.9h/组；白天排 30M 快筛（每组 &lt;1h）与开发，过夜排 100M 中试/912M 长任务；每实验支持 <code>--resume</code> 断点续训，不浪费已跑 step。</p>
+
+<h2>十、红线、契约同步与验收清单</h2>
+<div class="two">
+  <div class="card warn">
+    <h3>红线（不可越过）</h3>
+    <ul>
+      <li><strong>32k 词表冻结</strong>，不改词表与既有 GGUF 键语义；不引入外部模型权重/分词器/数据。</li>
+      <li><strong>不静默改架构</strong>：任何影响 GGUF 的结构改动，同一批改动必须覆盖导出器 + 引擎 + 夹具 + numpy 对拍 + 基准；否则不允许合入。</li>
+      <li><strong>不碰引擎非目标</strong>：128K 词表、FP8、DSA/CSA/HCA/mHC、GPU 推理后端、AVX-512、Q5_K/Q6_K 等其他 K-quant。</li>
+      <li><strong>不覆盖主线 checkpoint</strong>：实验产物独立目录；主线权重只在 S4 明确切换。</li>
+      <li><strong>不以单次 val 抽样的偶然好转判胜</strong>：必须对齐 token 预算、过 2σ 阈值或补 seed。</li>
+      <li><strong>不把未对拍的公式直接上线</strong>：分块 CE、QAT 伪量化等数值近似改动先写对拍断言。</li>
+    </ul>
+  </div>
+  <div class="card good">
+    <h3>架构改动验收清单（每次照抄执行）</h3>
+    <ul class="checklist">
+      <li><code>FrostModel/selfTest.py</code> 通过</li>
+      <li><code>makeTestGguf.py</code> 生成对应夹具（含新 arch/新形状）</li>
+      <li><code>Fimbulvetr/bench/parity.py</code> 对拍 maxAbs ≤1e-3（fp16 KV ≤5e-2）</li>
+      <li><code>fimbulvetr --selftest</code> 与 <code>host_selftest</code> 全 PASS</li>
+      <li><code>bench/bench.py --baseline bench/baseline.json</code> 回归通过（容差 30%）</li>
+      <li><code>exportGguf.py</code> 新权重可加载并生成正常（含 qkNorm/untied 等分支）</li>
+      <li>文档同步：<code>Fimbulvetr/README.md</code>、<code>docs/推理架构定稿.md</code>、<code>FrostModel/README.md</code></li>
+      <li>CI 全绿（Ubuntu / Windows / macOS 轻量档）</li>
+    </ul>
+  </div>
+</div>
+
+<h2>十一、立即可执行的 5 件事</h2>
+<div class="card">
+  <ol>
+    <li><strong>冻结当前基线</strong>（约 10 分钟）：
+<pre><code>cd FrostModel
+.venv\Scripts\python.exe evalModel.py --ckpt checkpoints/best.pt --mode ppl
+.venv\Scripts\python.exe evalModel.py --ckpt checkpoints/final.pt --mode ppl
+.venv\Scripts\python.exe evalModel.py --ckpt checkpoints/sft.pt --mode gen
+git rev-parse HEAD
+</code></pre>
+      把输出存到 <code>experiments/baseline/</code>。</li>
+    <li><strong>测当前吞吐与显存</strong>（约 4 分钟）：用 100 步小预算基准记录 <code>tok/s</code> 与 <code>torch.cuda.max_memory_allocated()</code>；再对照 <code>--seqLen 2048 --microBatch 2</code> 与 <code>--seqLen 1024 --microBatch 4</code>。</li>
+    <li><strong>做环境决策</strong>：搭 WSL2 + torch 2.8.0 cu128 + Triton 试 <code>torch.compile</code> 能否带来 ≥15% 吞吐；不行就在 Windows 上先落分块 CE + pinned 预取。</li>
+    <li><strong>测噪声底</strong>：同配置 3 个 seed 各 <code>--targetTokens 30000000</code>（≈35 分钟/个），用固定 val 窗口算 NLL 标准差，写进实验协议。</li>
+    <li><strong>改训练入口</strong>：给 <code>train.py</code> 加 <code>--override</code> 与固定评测窗口，新建 <code>experiments/</code> 运行器与登记模板；然后按第七节 Tier 0 队列开始扫第一轮（优先 lr/调度 + 数据多 epoch + seqLen 2048 + QK-Norm）。</li>
+  </ol>
+</div>
+
+<h2>十二、实验登记模板</h2>
+<pre><code>{
+  "expId": "tier0_lr_1.2e3_seq2048",
+  "hypothesis": "lr 提到 1.2e-3 + seqLen 2048 在 100M token 预算下降低 val NLL",
+  "git": "&lt;commit&gt;",
+  "config": { "preset": "default", "seqLen": 2048, "microBatch": 2, "gradAccum": 8, "lr": 1.2e-3 },
+  "seed": 1337,
+  "tokens": 100000000,
+  "val_nll": 0.0,
+  "ppl": 0.0,
+  "tok_per_s": 0,
+  "peak_vram_mb": 0,
+  "gen_smoke": "pass/fail/摘要",
+  "parity_max_abs": null,
+  "decision": "adopt | reject | retry-with-seed2",
+  "note": "只改了一个变量；对照 baseline valley NLL=…（2σ=…）"
+}
+</code></pre>
+
+<div class="footer">
+  生成于 2026-12-28 · 依据仓库实测：GPU 查询（RTX 5060 Ti 16311 MiB / sm_120）、<code>data/tokens/meta.json</code>（912.0M/1.63M）、<code>checkpoints/*.pt</code> 元数据（114M，300M tokens，best val 4.104，SFT step 8160，DPO step 60）、<code>train.py</code> / <code>sft.py</code> / <code>evalModel.py</code> / <code>exportGguf.py</code> / <code>Fimbulvetr/docs/推理架构定稿.md</code>。<br>
+  吞吐 14.6k tok/s 为既有记录值，落地前请以 100 步基准脚本复测；显存与耗时均为外推估算。
+</div>
+
+</div>
+</body>
+</html>
