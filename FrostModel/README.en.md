@@ -26,6 +26,7 @@ the output feeds directly into the in-house C++ inference engine **Fimbulvetr** 
 |---|---|---|---|
 | `default` | 12 layers · d=768 · 12 heads / 4 KV · FFN 2560 · ctx 2048 | ~114.25M | F0.1 default spec |
 | `300m-deep` | 32 layers · d=768 · 12 heads / 4 KV · FFN 3072 · ctx 2048 · `qkNorm=True` | 301.45M | Deep-slim + per-head QK-RMSNorm (RMSNorm per head before RoPE, ones-initialized) |
+| `114m-qknorm` | Same as `default` · `qkNorm=True` | ~114.25M | S2.1 winner (30M screen NLL -0.065, beyond the 2-sigma threshold) |
 
 Design alignment (strictly consistent with `Tools/Fimbulvetr/src`):
 - Tensor names `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … no QKV bias, `output.weight` not exported (tied); no QK norm by default, `qkNorm=True` additionally exports per-layer `attn_q_norm.weight` / `attn_k_norm.weight` (length head_dim) and writes `frostmol.attention.qk_norm=1`
