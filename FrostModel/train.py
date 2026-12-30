@@ -25,11 +25,20 @@ def stateDict(model):
     return getattr(model, "_orig_mod", model).state_dict()
 
 
-def getLr(step, maxSteps, warmup, maxLr, minLr):
+def getLr(step, maxSteps, warmup, maxLr, minLr, sched="cosine", wsdDecayFrac=0.2):
     if step < warmup:
         return maxLr * (step + 1) / max(1, warmup)
     if step >= maxSteps:
         return minLr
+    if sched == "wsd":
+        # Warmup-Stable-Decay: hold maxLr until the last decay fraction of
+        # the run, then decay linearly to minLr.
+        decaySteps = max(1, int(round(maxSteps * wsdDecayFrac)))
+        decayStart = max(1, maxSteps - decaySteps)
+        if step < decayStart:
+            return maxLr
+        ratio = (step - decayStart) / max(1, decaySteps)
+        return maxLr + (minLr - maxLr) * ratio
     ratio = (step - warmup) / max(1, maxSteps - warmup)
     return minLr + 0.5 * (maxLr - minLr) * (1.0 + math.cos(math.pi * ratio))
 
@@ -170,6 +179,10 @@ def main():
     ap.add_argument("--lr", type=float, default=8e-4)
     ap.add_argument("--minLr", type=float, default=8e-5)
     ap.add_argument("--warmup", type=int, default=300)
+    ap.add_argument("--sched", choices=["cosine", "wsd"], default="cosine",
+                    help="learning-rate schedule: cosine decay or WSD (warmup-stable-decay)")
+    ap.add_argument("--wsdDecayFrac", type=float, default=0.2,
+                    help="WSD: fraction of maxSteps used for the final linear decay")
     ap.add_argument("--wd", type=float, default=0.1)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--evalEvery", type=int, default=500)
@@ -311,7 +324,7 @@ def main():
     try:
         while step < maxSteps:
             tStep = time.perf_counter()
-            lr = getLr(step, maxSteps, args.warmup, args.lr, args.minLr)
+            lr = getLr(step, maxSteps, args.warmup, args.lr, args.minLr, args.sched, args.wsdDecayFrac)
             for g in optimizer.param_groups:
                 g["lr"] = lr
             optimizer.zero_grad(set_to_none=True)

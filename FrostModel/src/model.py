@@ -54,6 +54,21 @@ PRESETS = {
     # Deep and narrow 300M tier: deeper stack with QK-RMSNorm for stability
     # (the Fimbulvetr engine already loads attn_q_norm/attn_k_norm).
     "300m-deep": ModelConfig(nLayer=32, nEmbd=768, nHead=12, nHeadKv=4, nFfn=3072, ctxLen=2048, qkNorm=True),
+    # S2.1 winner: default 114M shape + per-head QK-RMSNorm (30M-token screen
+    # fixed-window NLL 5.4889 vs 5.5540 qkNorm=false mean, > 2 sigma).
+    "114m-qknorm": ModelConfig(qkNorm=True),
+    # S2.3 locked recipe: 114M shape + QK-RMSNorm + RoPE theta 100k.
+    "114m-s2": ModelConfig(qkNorm=True, ropeTheta=100000.0),
+    # S2.4 shape scan candidates (all <= 114.3M, QK-RMSNorm + theta 100k):
+    # GQA variants keep the 114M stack and shrink KV heads.
+    "114m-kv2": ModelConfig(qkNorm=True, ropeTheta=100000.0, nHeadKv=2),
+    "114m-kv1": ModelConfig(qkNorm=True, ropeTheta=100000.0, nHeadKv=1),
+    # Narrower FFN at equal depth, wider FFN at one layer less (capacity held).
+    "114m-ffn2048": ModelConfig(qkNorm=True, ropeTheta=100000.0, nFfn=2048),
+    "114m-ffn2816-l11": ModelConfig(qkNorm=True, ropeTheta=100000.0, nLayer=11, nFfn=2816),
+    # Depth/width extremes at equal KV (kv2): deeper-narrow vs shallower-wide.
+    "114m-deep16": ModelConfig(qkNorm=True, ropeTheta=100000.0, nLayer=16, nEmbd=640, nHead=10, nHeadKv=2, nFfn=2304),
+    "114m-wide10": ModelConfig(qkNorm=True, ropeTheta=100000.0, nLayer=10, nEmbd=896, nHead=14, nHeadKv=2, nFfn=2304),
 }
 
 

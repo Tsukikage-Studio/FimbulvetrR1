@@ -26,6 +26,7 @@
 |---|---|---|---|
 | `default` | 12 层 · d=768 · 12 头 / 4 KV · FFN 2560 · ctx 2048 | ~114.25M | F0.1 默认规格 |
 | `300m-deep` | 32 层 · d=768 · 12 头 / 4 KV · FFN 3072 · ctx 2048 · `qkNorm=True` | 301.45M | 深瘦 + per-head QK-RMSNorm（RoPE 前按头 RMSNorm，权重 ones 初始化） |
+| `114m-qknorm` | 同 `default` · `qkNorm=True` | ~114.25M | S2.1 获胜配置（30M 快筛 NLL −0.065，超过 2σ 阈值） |
 
 设计对齐点（与 `Tools/Fimbulvetr/src` 严格一致）：
 - 张量命名 `token_embd.weight` / `blk.N.attn_q.weight` / `ffn_gate.weight` … 无 QKV bias、不导出 `output.weight`（tied）；默认无 QK norm，`qkNorm=True` 时额外导出每层 `attn_q_norm.weight` / `attn_k_norm.weight`（长 head_dim）并写 `frostmol.attention.qk_norm=1`
