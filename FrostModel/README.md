@@ -63,6 +63,7 @@ Tools/FrostModel/
   selfTest.py       轻量自检（预分词正则 + 数据管线 + 模型前向 + DPO 损失 + QK-Norm/300m-deep 预设）
   scripts/setupEnv.ps1  在项目内创建 .venv 并安装 PyTorch cu128
   scripts/setupEnv.bat  同上，cmd.exe 版（纯 ASCII + CRLF）
+  scripts/runResumable.ps1  长训断线监督：异常退出后带 --autoResume 自动重启续训
 ```
 
 ## 执行顺序（手动触发）
@@ -124,7 +125,8 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - A/B 开关：`--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`；`--maxDocs N` 只扫描前 N 篇通用文档做快速试跑
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8`（每步 32768 tokens；显存不足就降 microBatch 到 2、gradAccum 提到 16，总 token 不变）
 - `train.py --preset default|300m-deep`（300m-deep = 32 层 / FFN 3072 / QK-RMSNorm；续训时自动校验 checkpoint 配置与 preset 一致）
-- `train.py --resume checkpoints/latest.pt` 断点续训
+- `train.py --resume checkpoints/latest.pt` 断点续训；`--autoResume` 自动挑选 `outDir` 中步数最高的 `latest.pt`/`best.pt`/`final.pt` 续训（保存模型 + 优化器 + RNG，样本顺序可精确接上；已完成则不重启）
+- `scripts/runResumable.ps1 -ExpId <id> -TrainArgs "--preset 114m-s2 ..."` 长训断线监督：子进程异常退出后按 `--saveEvery` 落盘的最新 checkpoint 自动重启续训，事件记 `supervisor.log`；创建 `experiments/<id>/STOP` 文件可在下一次重启前优雅停止
 - `train.py --override key=value`（可重复；模型键 = `ModelConfig` 字段如 `nLayer`/`qkNorm`/`ropeTheta`，训练键 = `lr`/`seqLen`/`betas` 等；`--configJson path.json` 支持扁平或 `{model,train,overrides}`）——不改代码跑形状/超参实验
 - `train.py --evalWindows 32`（默认：固定 val 前 32 个窗口做训练中验证，确定性可比；`0` 回退旧的随机 `--evalIters`）；`--expId <id>` 追加 `metrics.jsonl`；`--benchSteps N` 只跑 N 步并把吞吐/峰值显存写 `bench.json`
 - `runExp.py --id <id> --note "..." -- --preset default --override lr=8e-4 ...`：输出到 `experiments/<id>/`（`exp.json` / `train.log` / `metrics.jsonl` / checkpoint），不覆盖 `checkpoints/`
