@@ -63,6 +63,7 @@ Tools/FrostModel/
   selfTest.py       lightweight self-test (pre-tokenization regex + data pipeline + model forward + DPO loss + QK-Norm/300m-deep preset)
   scripts/setupEnv.ps1  create project-local .venv and install PyTorch cu128
   scripts/setupEnv.bat  same for cmd.exe (pure ASCII + CRLF)
+  scripts/runResumable.ps1  disconnect supervisor: auto-restarts long runs with --autoResume
 ```
 
 ## Execution Order (manually triggered)
@@ -124,7 +125,8 @@ Tools\Fimbulvetr\build\Release\fimbulvetr.exe -m Tools\FrostModel\export\frostmo
   - A/B switches: `--noClean` / `--noQuality` / `--noDedup` / `--noNearDedup`; `--maxDocs N` scans only the first N general documents for quick smoke runs
 - `train.py --seqLen 1024 --microBatch 4 --gradAccum 8` (32768 tokens per step; if VRAM is tight, drop microBatch to 2 and raise gradAccum to 16 — total tokens unchanged)
 - `train.py --preset default|300m-deep` (300m-deep = 32 layers / FFN 3072 / QK-RMSNorm; resume validates the checkpoint config against the preset)
-- `train.py --resume checkpoints/latest.pt` resume training
+- `train.py --resume checkpoints/latest.pt` resume training; `--autoResume` automatically picks the highest-step `latest.pt`/`best.pt`/`final.pt` in `outDir` (model + optimizer + RNG state are saved, so sample order continues exactly; already-completed runs exit without restarting)
+- `scripts/runResumable.ps1 -ExpId <id> -TrainArgs "--preset 114m-s2 ..."` supervisor for long runs: on abnormal child exit it relaunches from the newest `--saveEvery` checkpoint and logs events to `supervisor.log`; create `experiments/<id>/STOP` to stop gracefully before the next relaunch
 - `train.py --override key=value` (repeatable; model keys = `ModelConfig` fields like `nLayer`/`qkNorm`/`ropeTheta`, train keys = `lr`/`seqLen`/`betas`, ...; `--configJson path.json` accepts flat or `{model,train,overrides}`) — run shape/hyperparameter experiments without code edits
 - `train.py --evalWindows 32` (default: fixed first 32 val windows for deterministic in-loop validation; `0` falls back to legacy random `--evalIters`); `--expId <id>` appends `metrics.jsonl`; `--benchSteps N` runs N steps only and writes throughput/peak-VRAM `bench.json`
 - `runExp.py --id <id> --note "..." -- --preset default --override lr=8e-4 ...` writes to `experiments/<id>/` (`exp.json` / `train.log` / `metrics.jsonl` / checkpoints) and never overwrites `checkpoints/`

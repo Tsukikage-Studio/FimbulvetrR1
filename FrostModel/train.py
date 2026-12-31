@@ -25,6 +25,50 @@ def stateDict(model):
     return getattr(model, "_orig_mod", model).state_dict()
 
 
+def captureRng():
+    """Save CPU/CUDA/numpy RNG state so resume continues the exact sample order."""
+    state = {"torch": torch.get_rng_state(), "numpy": np.random.get_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restoreRng(state):
+    if not state:
+        return
+    if "torch" in state:
+        torch.set_rng_state(state["torch"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def pickResumeCkpt(outDir, maxSteps):
+    """Pick the highest-step checkpoint in outDir for --autoResume.
+
+    Returns (path, step, finished); finished=True means a checkpoint already
+    reached the end of the target budget, so a restarted run should exit 0.
+    """
+    candidates = []
+    for name in ("latest.pt", "best.pt", "final.pt"):
+        p = outDir / name
+        if not p.is_file():
+            continue
+        try:
+            ck = torch.load(str(p), map_location="cpu", weights_only=False)
+            step = int(ck.get("step", -1))
+        except Exception as e:
+            print("[train] ignore unreadable checkpoint %s: %s" % (p, e), flush=True)
+            continue
+        candidates.append((step, name, p))
+    if not candidates:
+        return None, -1, False
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    step, _, p = candidates[-1]
+    return p, step, step >= maxSteps - 1
+
+
 def getLr(step, maxSteps, warmup, maxLr, minLr, sched="cosine", wsdDecayFrac=0.2):
     if step < warmup:
         return maxLr * (step + 1) / max(1, warmup)
@@ -203,7 +247,10 @@ def main():
                     help="AdamW betas as two comma-separated floats")
     ap.add_argument("--benchSteps", type=int, default=0,
                     help=">0: run only this many steps for a throughput/memory benchmark, write outDir/bench.json")
-    ap.add_argument("--resume", default="")
+    ap.add_argument("--resume", default="",
+                    help="explicit checkpoint .pt to resume from (model + optimizer + RNG)")
+    ap.add_argument("--autoResume", action="store_true",
+                    help="automatically continue from the highest-step checkpoint in outDir")
     ap.add_argument("--preset", choices=sorted(PRESETS), default="default",
                     help="model size preset defined in src/model.py (default / 300m-deep)")
     ap.add_argument("--seed", type=int, default=1337)
@@ -274,8 +321,17 @@ def main():
     startStep = 0
     tokensSeen = 0
     bestVal = 1e9
-    if args.resume:
-        ck = torch.load(args.resume, map_location="cpu", weights_only=False)
+    rngState = None
+    resumePath = args.resume
+    if args.autoResume and not resumePath:
+        resumePath, ckStep, finished = pickResumeCkpt(outDir, maxSteps)
+        if finished:
+            print("[train] --autoResume: 已有 checkpoint 完成 maxSteps=%d，无需重启" % maxSteps, flush=True)
+            return
+        if resumePath is not None:
+            print("[train] --autoResume selected %s (step=%d)" % (resumePath, ckStep), flush=True)
+    if resumePath:
+        ck = torch.load(resumePath, map_location="cpu", weights_only=False)
         ckCfg = ModelConfig(**ck["config"])
         if ckCfg.toDict() != cfg.toDict():
             raise SystemExit("[train] --resume checkpoint 配置与 --preset %s 不一致: %s" % (args.preset, ckCfg.toDict()))
@@ -284,7 +340,15 @@ def main():
         startStep = int(ck["step"]) + 1
         tokensSeen = int(ck.get("tokensSeen", startStep * tokensPerStep))
         bestVal = float(ck.get("bestVal", 1e9))
-        print("[train] resumed from %s at step %d (tokens=%dM)" % (args.resume, startStep, tokensSeen // 1_000_000), flush=True)
+        rngState = ck.get("rng")
+        prevArgs = ck.get("args") or {}
+        diffKeys = [k for k in ("seqLen", "microBatch", "gradAccum", "targetTokens", "maxSteps",
+                                "lr", "minLr", "warmup", "sched", "wsdDecayFrac", "seed")
+                    if k in prevArgs and prevArgs[k] != vars(args).get(k)]
+        if diffKeys:
+            print("[train] WARN 续训超参与 checkpoint 不同: %s" % ", ".join(
+                "%s %s->%s" % (k, prevArgs[k], vars(args).get(k)) for k in diffKeys), flush=True)
+        print("[train] resumed from %s at step %d (tokens=%dM)" % (resumePath, startStep, tokensSeen // 1_000_000), flush=True)
 
     if args.benchSteps > 0:
         maxSteps = startStep + args.benchSteps
@@ -305,6 +369,7 @@ def main():
             "config": cfg.toDict(),
             "bestVal": bestVal,
             "args": vars(args),
+            "rng": captureRng(),
         }
         tmp = outDir / (name + ".tmp")
         torch.save(ck, tmp)
@@ -312,6 +377,7 @@ def main():
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
+    restoreRng(rngState)
     model.train()
     t0 = time.time()
     benchT0 = time.perf_counter()

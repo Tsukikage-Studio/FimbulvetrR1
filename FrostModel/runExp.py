@@ -52,20 +52,29 @@ def main():
         raise SystemExit("非法实验 id: %r" % args.id)
     expDir = ROOT / "experiments" / args.id
     expJson = expDir / "exp.json"
-    resuming = "--resume" in forwarded
+    resuming = "--resume" in forwarded or "--autoResume" in forwarded
     if expDir.exists() and any(expDir.iterdir()) and not (args.force or resuming):
-        raise SystemExit("实验目录已存在: %s（用 --force 覆盖或 --resume 续训）" % expDir)
+        raise SystemExit("实验目录已存在: %s（用 --force 覆盖或 --resume/--autoResume 续训）" % expDir)
     expDir.mkdir(parents=True, exist_ok=True)
 
     cmd = [sys.executable, str(TRAIN), "--outDir", str(expDir), "--expId", args.id] + forwarded
+    prevMeta = {}
+    if expJson.is_file():
+        try:
+            with open(expJson, "r", encoding="utf-8") as f:
+                prevMeta = json.load(f)
+        except Exception:
+            prevMeta = {}
     meta = {
         "id": args.id,
         "note": args.note,
-        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "created": prevMeta.get("created", time.strftime("%Y-%m-%dT%H:%M:%S")),
         "cwd": str(ROOT),
         "python": sys.executable,
         "gitHead": gitHead(),
         "resume": resuming,
+        "restarts": int(prevMeta.get("restarts", 0)) + (1 if prevMeta else 0),
+        "initialCmd": prevMeta.get("initialCmd", cmd),
         "cmd": cmd,
         "forwardedArgs": forwarded,
     }
