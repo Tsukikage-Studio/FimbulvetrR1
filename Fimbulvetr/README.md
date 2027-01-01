@@ -163,7 +163,7 @@ int main(void) {
 - `int fvModelInfo(ctx, &info)`：一次性读取模型元数据快照（调用前须设 `info.structSize = sizeof(info)`；库按 `structSize` 截断写入，后续新增字段对旧宿主安全）；CLI 的 `[load]` 日志与上下文上限检查即来自它。
 - `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`：词表查询（token 串→id、是否特殊 token、原始词表串；`fvRawToken` 缓冲约定同 `fvDecode`：空结果返回 0，非空且缓冲不足返回负的所需大小）。
 - `int fvKernelSelfTest(&simd, &maxErr)`：SIMD vs 标量内核自检（无需模型，`--selftest` 经此调用；容差 `maxAbsDiff < 2e-3`，纯标量主机 `maxErr` 恒为 0）。
-- 环境变量：`FIMBULVETR_KV_FP16=1` 启用 fp16 KV cache（约减半缓存读写）；`FIMBULVETR_KV_WINDOW=N` 启用最后 N token 的滑窗注意力（环形缓冲）；`FIMBULVETR_KV_FP16` / `WINDOW` 可通过 `fvKvFp16` / `fvKvWindow` 查询实际生效值。
+- 环境变量：`FIMBULVETR_KV_FP16=1` 启用 fp16 KV cache（约减半缓存读写）；`FIMBULVETR_KV_Q4=1` 启用 Q4_0 块量化 KV cache（约减半 fp16 的存储，见下）；`FIMBULVETR_KV_WINDOW=N` 启用最后 N token 的滑窗注意力（环形缓冲）；三者可经 `fvKvFp16` / `fvKvQ4` / `fvKvWindow` 查询实际生效值。
 
 ## 正确性要点
 
@@ -173,7 +173,7 @@ int main(void) {
 - 每头 Q/K RMSNorm（`attn_q_norm` / `attn_k_norm`）：检测到张量即加载；配置声明 `frostmol.attention.qk_norm=1` 而权重缺失时直接报错，不静默算错；`exportGguf.py` 对 `qkNorm=True`（如 300m-deep 预设）写这两个 1D F32 张量与元数据。
 - Fimbulvetr MLA 缓存行布局：`[k_nope (nHead·qkNope) | k_pe (ropeDim) | v (nHead·vHeadDim)]`；`attn_kv_a_mqa` 输出 `[c_kv | k_pe]` 先对 `c_kv` 做 RMSNorm，再经 `attn_kv_b` 展开为每头 `[k_nope | v]`；RoPE 只作用于 q/k 的 `rope.dimension_count` 维。规则见 `docs/推理架构定稿.md`，`bench/parity.py` 有同构 numpy 参考。
 - MoE：路由 `softmax(全部专家) → top-k → 归一化`（平局取小专家号保证确定性），专家权重为 3D 张量 `[in, out, nExpert]`（按专家分片即普通 2D 矩阵），共享专家固定权重 1 叠加；`leading_dense_block_count` 之前的层走稠密 FFN。
-- KV cache：默认 fp32；`FIMBULVETR_KV_FP16=1` 存 fp16（评估注意力的窗口行先反量化到 float 再走同一套点积/加权累加内核）；`FIMBULVETR_KV_WINDOW=N` 用 `slot = pos % N` 环形写入，注意力只读 `[pos-N+1, pos]`，前缀长度需 ≤ 滑窗。
+- KV cache：默认 fp32；`FIMBULVETR_KV_FP16=1` 存 fp16（评估注意力的窗口行先反量化到 float 再走同一套点积/加权累加内核）；`FIMBULVETR_KV_Q4=1` 存 Q4_0 块量化（每 32 值一块：fp16 scale `d = amax/7` + 16 字节 4-bit nibble，行长非 32 倍数时尾块补零；与 `FIMBULVETR_KV_FP8`/`FP16` 互斥；数值噪声为 4-bit 量级——tiny 夹具实测 logits maxAbs ≈0.3 vs fp32，长上下文省容量场景专用，启用前建议按模型验证质量）；`FIMBULVETR_KV_WINDOW=N` 用 `slot = pos % N` 环形写入，注意力只读 `[pos-N+1, pos]`，前缀长度需 ≤ 滑窗（`setPrefix` 按 `kvSlots` 全层最小槽数校验）。
 - 校验 `token_embd` / `output.weight` 维度；去掉每步多余的 logits 清零。
 - Q4_0：`quant.h` / `kernelsAvx2.cpp` 内核 + `exportGguf.py --quant q4_0` 导出均已落地；导出端与 `quant.h` 反量化公式逐位对拍通过（d 取 amax/7 正值约定，值域 [-8,7]）。
 - Q4_K：ggml 超块格式（256 值 / 144 字节 = fp16 `d` + fp16 `dmin` + 12 字节 6-bit scale/min + 128 字节 4-bit q；每 32 值一个子块），反量化 `value = d·sc·q − dmin·m`；6-bit 打包与 `ggml` 的 `getScaleMinK4` 一致（j<4 取低 6 位，j≥4 与高 2 位拼合）。导出端 `q4_kBytes`（file_type 14 = Q4_K_S）与引擎标量/AVX2 内核对应；导出器自洽反量化 RMSE 0.0899（同数据 Q4_0 约 0.1312）。

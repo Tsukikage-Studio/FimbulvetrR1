@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""FrostMol 分词器工具：与 Fimbulvetr C++ Tokenizer 对齐的预分词正则 + BPE 训练/导出。"""
+"""FrostMol tokenizer utilities: pretokenization regex aligned with the Fimbulvetr C++ Tokenizer + BPE training/export."""
 import json
 from pathlib import Path
 
@@ -7,7 +7,7 @@ SPECIAL_TOKENS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
 
 def buildByteMap():
-    """GPT-2 字节映射，与 Fimbulvetr tokenizer.cpp buildByteMap 完全一致。"""
+    """GPT-2 byte map, exactly identical to Fimbulvetr tokenizer.cpp buildByteMap."""
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     cs = bs[:]
     n = 0
@@ -27,8 +27,9 @@ def tokenStrToUtf8(t: str) -> str:
     return bytes(U2B[ch] for ch in t).decode("utf-8", "replace")
 
 
-# 预分词正则（与 Fimbulvetr C++ encodeSegment 逐分支对齐）。
-# C++ 侧无法用 Unicode 正则，按常用区块近似 \p{L}/\p{N}/\s；两侧在常见中英文与代码字符上一致。
+# Pretokenization regex (branch-by-branch aligned with Fimbulvetr C++ encodeSegment).
+# The C++ side cannot use Unicode regex, so \p{L}/\p{N}/\s are approximated by common script
+# blocks; both sides agree on common Chinese/English text and code characters.
 PRETOK_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)"
     r"|[^\r\n\p{L}\p{N}]?\p{L}+"
@@ -41,7 +42,7 @@ PRETOK_PATTERN = (
 
 
 def _isLetterApprox(c: int) -> bool:
-    """与 tokenizer.cpp isLetterCp 完全一致的范围近似。"""
+    """Range approximation identical to tokenizer.cpp isLetterCp."""
     if (ord("a") <= c <= ord("z")) or (ord("A") <= c <= ord("Z")):
         return True
     if c < 0x80:
@@ -82,7 +83,7 @@ def _isSpaceApprox(c: int) -> bool:
 
 
 def mirrorPieces(text: str):
-    """逐行移植 Fimbulvetr encodeSegment（同一套预分词正则的等价分支）的分段逻辑。"""
+    """Line-by-line port of the Fimbulvetr encodeSegment segmentation logic (equivalent branches of the same pretokenization regex)."""
     isLetter = _isLetterApprox
     isDigit = _isDigitApprox
     isNl = _isNlApprox
@@ -166,7 +167,7 @@ def mirrorPieces(text: str):
 
 
 def regexPieces(text: str):
-    """独立实现同一套预分词正则（按 Unicode 类别，不依赖 re 的 \p{L} 支持），用于交叉校验。"""
+    """Independent implementation of the same pretokenization regex (by Unicode category, not relying on re's \p{L} support), used for cross-checking."""
     import unicodedata
 
     def isL(c):
@@ -249,14 +250,14 @@ def createTokenizer():
     try:
         byteLevel = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     except TypeError:
-        # 旧版 tokenizers 没有 use_regex 参数
+        # older tokenizers versions lack the use_regex parameter
         byteLevel = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tok.pre_tokenizer = pre_tokenizers.Sequence([split, byteLevel])
     return tok
 
 
 def trainTokenizer(docs, outPath, vocabSize=32000, length=None):
-    """docs: 可迭代文本；length: 文档条数（仅用于进度显示）。"""
+    """docs: iterable of texts; length: number of documents (only for progress display)."""
     from tokenizers import pre_tokenizers, trainers
 
     tok = createTokenizer()
@@ -280,12 +281,12 @@ def loadTokenizer(path):
 
 
 def encodeIds(tok, text: str):
-    """编码为 token id 列表（不额外加特殊 token，但会识别文本中的控制 token）。"""
+    """Encode to a list of token ids (no extra special tokens added, but control tokens in the text are recognized)."""
     return tok.encode(text, add_special_tokens=False).ids
 
 
 def exportGgufMeta(tok):
-    """从 tokenizer.json 提取 GGUF 需要的 tokens/merges/token_type。"""
+    """Extract tokens/merges/token_type needed by GGUF from tokenizer.json."""
     tjson = json.loads(tok.to_str())
     added = {a["content"]: a for a in tjson.get("added_tokens", [])}
     vocab = tok.get_vocab()

@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""SFT：在预训练权重上用 ChatML 指令数据微调（alpaca 中文 + 游戏 QA），只对回复计算 loss。"""
+"""SFT: fine-tune pretrained weights on ChatML instruction data (alpaca Chinese + game QA), computing loss on responses only."""
 import argparse
 import csv
 import math

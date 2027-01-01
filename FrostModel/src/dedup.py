@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""文档级去重：精确去重（摘要集合）+ MinHash-LSH 近似去重。
+"""Document-level dedup: exact dedup (digest set) + MinHash-LSH near dedup.
 
-MinHash 设计（面向中文文档，纯 numpy，无需外部依赖）：
-  * shingle：文档 UTF-8 字节的 5-gram 多项式滚动哈希（等价于字符 5-gram 的
-    更细分粒度；窗口内字节级，跨文档不混合）。
-  * 均匀采样最多 samples 个 shingle（长文档不必每次扫全量）→ 每个 shingle
-    用 k 组线性变换 (h * a_i + b_i) mod 2^64 取最小值，得到 k 维 MinHash
-    签名；两组签名的逐维相等频率即 Jaccard 的无偏估计。
-  * LSH：签名切成 bands × rows（bands * rows == k），每个 band 做一次 64-bit
-    混合作为桶键；任一 band 同桶即进入候选集，再用签名相等比例（Jaccard
-    估计）≥ threshold 判定为近似重复。
+MinHash design (for Chinese documents, pure numpy, no external dependency):
+  * shingle: 5-gram polynomial rolling hash over the document's UTF-8 bytes (a finer
+    granularity than character 5-grams; byte-level within the window, never mixed across documents).
+  * Uniformly sample at most `samples` shingles (long documents need not be scanned fully each
+    time); each shingle is reduced with k linear transforms (h * a_i + b_i) mod 2^64 keeping the
+    minimum, yielding a k-dim MinHash signature; the per-dim equality frequency of two signatures
+    is an unbiased estimate of the Jaccard similarity.
+  * LSH: the signature is cut into bands x rows (bands * rows == k); each band is hashed once
+    with a 64-bit mix as the bucket key; any band landing in the same bucket adds to the candidate
+    set, then near-duplicate is decided by signature equality ratio (Jaccard estimate) >= threshold.
 """
 import numpy as np
 

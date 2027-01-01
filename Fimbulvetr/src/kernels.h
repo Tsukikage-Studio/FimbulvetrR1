@@ -1,6 +1,9 @@
 ﻿#pragma once
-// 量化 / 向量内核的统一入口：运行时检测 AVX2+FMA+F16C，可用则走 SIMD，否则退回 quant.h 标量实现
-// 注意：本文件不依赖 quant.h，避免头文件循环；实现位于 kernels.cpp / kernelsAvx2.cpp
+// Unified entry point for quantized / vector kernels: detects AVX2+FMA+F16C at
+// runtime and uses SIMD when available, otherwise falls back to the scalar
+// implementations in quant.h
+// Note: this file does not include quant.h to avoid header cycles;
+// implementations live in kernels.cpp / kernelsAvx2.cpp
 
 #include <cstdint>
 
@@ -20,26 +23,39 @@
 
 namespace kernels {
 
-// 运行期检测：是否允许调用 kernelsAvx2.cpp 中的 AVX2 内核
+// Runtime detection: whether the AVX2 kernels in kernelsAvx2.cpp may be called
 bool avx2Enabled();
 
-// 行点积（w 行为量化权重，x 为 float 激活）；type 取值遵循 GGML 枚举
+// ---- KernelDispatch (P0 architecture upgrade route §3.3) ----
+// Quant type -> kernel function table: adding a quant type means adding one
+// row to the table in kernels.cpp; call sites (matvec / embed) never branch
+// on type again. ISA selection happens inside the table (AVX2 entry when
+// avx2Enabled() is true, scalar otherwise).
+using DotRowFn = float (*)(const uint8_t* row, const float* x, int n);
+// Returns the row-dot kernel for a GGML tensor type; throws
+// std::runtime_error for unsupported types.
+DotRowFn dotKernelFor(uint32_t ggmlType);
+
+// Row dot product (row w holds quantized weights, x is a float activation); type follows the GGML enum
 float dotF32(const uint8_t* row, const float* x, int n);
 float dotF16(const uint8_t* row, const float* x, int n);
 float dotQ8_0(const uint8_t* row, const float* x, int n);
 float dotQ4_0(const uint8_t* row, const float* x, int n);
 float dotQ4_K(const uint8_t* row, const float* x, int n);
+float dotQ6_K(const uint8_t* row, const float* x, int n);
 
-// 向量运算（注意力路径）
+// Vector ops (attention path)
 float vecDotF32(const float* a, const float* b, int n);
 void vecScaleAdd(float* y, const float* x, float w, int n);
 
-// ---- AVX2 内核（仅在 avx2Enabled() 为真时被调用，单独编译单元带 /arch:AVX2） ----
+// ---- AVX2 kernels (called only when avx2Enabled() is true; separate translation unit compiled with /arch:AVX2) ----
 float dotF32Avx2(const uint8_t* row, const float* x, int n);
 float dotF16Avx2(const uint8_t* row, const float* x, int n);
 float dotQ8_0Avx2(const uint8_t* row, const float* x, int n);
 float dotQ4_0Avx2(const uint8_t* row, const float* x, int n);
 float dotQ4_KAvx2(const uint8_t* row, const float* x, int n);
+// Note: Q6_K has no SIMD kernel yet; dotKernelFor() falls back to the scalar
+// entry (the dispatch table supports nullptr avx2 columns).
 float vecDotF32Avx2(const float* a, const float* b, int n);
 void vecScaleAddAvx2(float* y, const float* x, float w, int n);
 

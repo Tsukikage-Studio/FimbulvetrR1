@@ -81,7 +81,7 @@ def greedyChat(model, tok, prompt, maxTokens, device):
         ids.append(nxt)
     # Decode through tok.tokenStrToUtf8: the self-trained BPE is byte-level
     # and tokenizer.json has no byte-level decoder, so plain HF decode would
-    # return mojibake like "ä»Ģä¹Ī" instead of "什么".
+    # return mojibake like "ä»Ģä¹Ī" instead of proper Chinese text.
     return "".join(tokUtil.tokenStrToUtf8(tok.id_to_token(i)) for i in out)
 
 
@@ -108,7 +108,7 @@ def runLmEval(hfPath, tasks, batchSize, device):
         import lm_eval
     except ImportError:
         raise SystemExit("lm-eval 未安装: .venv/Scripts/pip.exe install lm-eval")
-    modelArgs = "pretrained=%s,dtype=float32,trust_remote_code=False" % hfPath
+    modelArgs = "pretrained=%s,dtype=float32,trust_remote_code=True,attn_implementation=eager" % hfPath
     results = lm_eval.simple_evaluate(
         model="hf", model_args=modelArgs, tasks=tasks.split(","),
         batch_size=batchSize, device="cuda" if device.type == "cuda" else "cpu",

@@ -1,8 +1,8 @@
 ﻿# -*- coding: utf-8 -*-
-"""极简 GGUF v3 写出器：支持 u32 / f32 / string / string 数组 / i32 数组元数据，张量支持 F32 / F16 / Q8_0。
+"""Minimal GGUF v3 writer: supports u32 / f32 / string / string-array / i32-array metadata, tensors in F32 / F16 / Q8_0.
 
-布局与 Fimbulvetr src/gguf.cpp 解析器一致：
-  张量 dims 按逻辑逆序存放（dims[0]=输入维=ne0），权重矩阵按 [out, in] 行主序存放。
+Layout matches the Fimbulvetr src/gguf.cpp parser:
+  tensor dims stored in logical reverse order (dims[0]=input dim=ne0); weight matrices stored row-major as [out, in].
 """
 import struct
 from pathlib import Path
@@ -14,6 +14,7 @@ GGML_F16 = 1
 GGML_Q4_0 = 2
 GGML_Q8_0 = 8
 GGML_Q4_K = 12
+GGML_Q6_K = 14
 
 KV_U32 = 4
 KV_I32 = 5
@@ -64,7 +65,7 @@ class GgufWriter:
         self.kv.append((key, KV_ARR, payload))
 
     def addTensor(self, name, data: bytes, dims, ggmlType):
-        """dims 按 ne0 在前（即 [in, out] / [cols, rows]），data 为对应行主序字节。"""
+        """dims has ne0 first (i.e. [in, out] / [cols, rows]); data is the corresponding row-major bytes."""
         self.tensors.append((name, tuple(int(d) for d in dims), int(ggmlType), data))
 
     def write(self, path):
@@ -77,7 +78,7 @@ class GgufWriter:
             buf += struct.pack("<I", ktype)
             buf += payload
 
-        # 先计算张量数据偏移（相对数据区起点）
+        # first compute tensor data offsets (relative to the data section start)
         offsets = []
         cur = 0
         for name, dims, ttype, data in self.tensors:
@@ -91,7 +92,7 @@ class GgufWriter:
                 buf += struct.pack("<Q", d)
             buf += struct.pack("<IQ", ttype, off)
 
-        # 数据区按 ALIGN 对齐
+        # data section aligned to ALIGN
         if len(buf) % ALIGN:
             buf += b"\x00" * (ALIGN - len(buf) % ALIGN)
         for (name, dims, ttype, data), off in zip(self.tensors, offsets):
@@ -110,7 +111,7 @@ def f32Bytes(arr: np.ndarray) -> bytes:
 
 
 def q8_0Bytes(arr: np.ndarray) -> bytes:
-    """arr: [rows, cols] float；cols 必须为 32 的倍数。块格式 = fp16 d + 32 个 int8。"""
+    """arr: [rows, cols] float; cols must be a multiple of 32. Block format = fp16 d + 32 int8."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
     rows, cols = a.shape
     if cols % 32 != 0:
@@ -128,10 +129,10 @@ def q8_0Bytes(arr: np.ndarray) -> bytes:
 
 
 def q4_0Bytes(arr: np.ndarray) -> bytes:
-    """arr: [rows, cols] float；cols 必须为 32 的倍数。
-    块格式 = fp16 d + 16 字节打包 nibble（与 Fimbulvetr quant.h 逐位对齐）：
-    字节 j 的低 4 位 = 元素 j，高 4 位 = 元素 j+16；
-    反量化值 = d * (nibble - 8)，量化值域 [-8, 7]，d 取 amax/7（正值约定）。"""
+    """arr: [rows, cols] float; cols must be a multiple of 32.
+    Block format = fp16 d + 16 bytes of packed nibbles (bit-exact with Fimbulvetr quant.h):
+    byte j low 4 bits = element j, high 4 bits = element j+16;
+    dequantized value = d * (nibble - 8), quantized range [-8, 7], d = amax/7 (positive-scale convention)."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
     rows, cols = a.shape
     if cols % 32 != 0:
@@ -150,25 +151,26 @@ def q4_0Bytes(arr: np.ndarray) -> bytes:
 
 
 def q4_kBytes(arr: np.ndarray) -> bytes:
-    """arr: [rows, cols] float; cols 必须为 256 的倍数。
-    Q4_K 超级块（ggml type 12，144 字节 / 256 值），布局对齐 ggml-common.h
-    block_q4_K 与 Fimbulvetr quant.h 的 getScaleMinK4：
-      [0:2] fp16 d, [2:4] fp16 dmin, [4:16] 12 字节 6-bit 打包 scales/mins,
-      [16:144] 128 字节 4-bit quants（每 32 字节承载两个 32 值子块：低 nibble
-      偶数子块 q，高 nibble 奇数子块 q）。
-    反量化：value = d * sc * q - dmin * m（sc/m 为各子块 6-bit 值）。
-    量化：子块内拟合 x ≈ A*q - B（A,B>=0），再把 A/B 归一到超块 fp16
-    d/dmin 的 6-bit 量级内，最后按量化后的 Aq/Bq 反解 4-bit q。"""
+    """arr: [rows, cols] float; cols must be a multiple of 256.
+    Q4_K super-block (ggml type 12, 144 bytes / 256 values), layout aligned with ggml-common.h
+    block_q4_K and Fimbulvetr quant.h getScaleMinK4:
+      [0:2] fp16 d, [2:4] fp16 dmin, [4:16] 12 bytes of 6-bit packed scales/mins,
+      [16:144] 128 bytes of 4-bit quants (each 32-byte group carries two 32-value sub-blocks: low
+      nibble = even sub-block q, high nibble = odd sub-block q).
+    Dequantize: value = d * sc * q - dmin * m (sc/m are the 6-bit values of each sub-block).
+    Quantize: fit x ≈ A*q - B within each sub-block (A,B>=0), then normalize A/B into the 6-bit
+    magnitude of the super-block fp16 d/dmin, and finally solve back the 4-bit q from the
+    quantized Aq/Bq."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
     rows, cols = a.shape
     if cols % 256 != 0:
         raise ValueError("Q4_K 要求列数 %% 256 == 0，当前 %d" % cols)
     nb = cols // 256
-    blocks = a.reshape(rows, nb, 8, 32)  # [rows, 超块, 8 子块, 32 值]
+    blocks = a.reshape(rows, nb, 8, 32)  # [rows, super-block, 8 sub-blocks, 32 values]
     hi = blocks.max(axis=-1)
     lo = blocks.min(axis=-1)
     neg = lo < 0
-    # 子块跨过 0 时需要偏移 B=-min；否则 A=max/15、B=0（q 取 0..15）
+    # when a sub-block crosses 0 an offset B=-min is needed; otherwise A=max/15, B=0 (q in 0..15)
     B = np.maximum(np.where(neg, -lo, 0.0), 0.0).astype(np.float32)
     A = np.maximum(np.where(neg, (hi - lo) / 15.0, hi / 15.0), 0.0).astype(np.float32)
     d = (A.max(axis=-1) / 63.0).astype(np.float16)
@@ -186,13 +188,13 @@ def q4_kBytes(arr: np.ndarray) -> bytes:
                  np.rint((blocks + Bq[..., None]) / denom[..., None]), 0.0)
     q = np.clip(q, 0, 15).astype(np.uint8)
 
-    # 12 字节 6-bit scales/mins（getScaleMinK4 的逆映射）
+    # 12 bytes of 6-bit scales/mins (inverse of getScaleMinK4)
     scales = np.zeros((rows, nb, 12), dtype=np.uint8)
     scales[..., 0:4] = (sc[..., 0:4] & 0x3F) | ((sc[..., 4:8] >> 4) << 6)
     scales[..., 4:8] = (mn[..., 0:4] & 0x3F) | ((mn[..., 4:8] >> 4) << 6)
     scales[..., 8:12] = (sc[..., 4:8] & 0x0F) | ((mn[..., 4:8] & 0x0F) << 4)
 
-    # 128 字节 qs：每 32 字节 = 偶子块(低 nibble) | 奇子块(高 nibble)
+    # 128 bytes of qs: each 32 bytes = even sub-block (low nibble) | odd sub-block (high nibble)
     qp = q.reshape(rows, nb, 4, 2, 32)
     qs = (qp[:, :, :, 0, :] | (qp[:, :, :, 1, :] << 4)).reshape(rows, nb, 128)
 
@@ -201,4 +203,56 @@ def q4_kBytes(arr: np.ndarray) -> bytes:
     out[..., 2:4] = dmin.view(np.uint8).reshape(rows, nb, 2)
     out[..., 4:16] = scales
     out[..., 16:144] = qs
+    return out.tobytes()
+
+
+def q6_kBytes(arr: np.ndarray) -> bytes:
+    """arr: [rows, cols] float; cols must be a multiple of 256.
+    Q6_K super-block (ggml type 14, 210 bytes / 256 values), layout aligned with ggml block_q6_K
+    and the dot-product/dequantize branches of Fimbulvetr quant.h (isomorphic to dequantize_row_q6_K):
+      [0:2] fp16 d, [2:18] 16 int8 sub-block scales (16 values per sub-block),
+      [18:146] 128B low-4-bit ql, [146:210] 64B high-2-bit qh.
+    Dequantize: value = d * sc * (q6bit - 32), q6bit in [0,63].
+    Quantization scheme (simplified quantize_row_q6_K_ref, symmetric, no offset):
+      per-sub-block effective scale A = amax/31; super-block d = max(A)/127;
+      sc = round(A/d) in [0,127] (read directly as int8, positive sign suffices);
+      q = round(x/(d*sc)) clipped to [-32,31], stored as q+32."""
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    rows, cols = a.shape
+    if cols % 256 != 0:
+        raise ValueError("Q6_K 要求列数 %% 256 == 0，当前 %d" % cols)
+    nb = cols // 256
+    sub = a.reshape(rows, nb, 16, 16)
+    amax = np.abs(sub).max(axis=-1)                       # [rows, nb, 16]
+    A = amax / 31.0
+    maxA = A.max(axis=-1)                                 # [rows, nb]
+    d = (maxA / 127.0).astype(np.float16)
+    d32 = d.astype(np.float32)
+    safeD = np.where(d32 > 0, d32, 1.0)[..., None]
+    sc = np.clip(np.rint(np.where((maxA > 0)[..., None], A / safeD, 0.0)), 0, 127).astype(np.int8)
+    eff = d32[..., None] * sc.astype(np.float32)          # effective scale per sub-block [rows, nb, 16]
+    effFull = np.repeat(eff, 16, axis=-1)                 # expand to value domain [rows, nb, 256]
+    q = np.where(effFull > 0, np.rint(a.reshape(rows, nb, 256) / np.where(effFull > 0, effFull, 1.0)), 0.0)
+    q6 = np.clip(q, -32, 31).astype(np.int32) + 32        # storage domain [0,63]
+    q6 = q6.astype(np.uint8).reshape(rows, nb, 2, 128)
+
+    # bit packing (inverse of quantize_row_q6_K_ref):
+    #   ql[64B block n2 + l]      = L[n2*128 + l] low4 | L[n2*128 + l+64] low4 << 4
+    #   ql[64B block n2 + l + 32] = L[n2*128 + l+32] low4 | L[n2*128 + l+96] low4 << 4
+    #   qh[32B block n2 + l]      = (L[l]>>4) | (L[l+32]>>4)<<2 | (L[l+64]>>4)<<4 | (L[l+96]>>4)<<6
+    qlOut = np.zeros((rows, nb, 128), dtype=np.uint8)
+    qhOut = np.zeros((rows, nb, 64), dtype=np.uint8)
+    l = np.arange(32)
+    for n2 in (0, 1):
+        c = q6[:, :, n2, :]                               # [rows, nb, 128]
+        qlOut[:, :, n2 * 64 + l] = (c[..., l] & 0xF) | ((c[..., l + 64] & 0xF) << 4)
+        qlOut[:, :, n2 * 64 + l + 32] = (c[..., l + 32] & 0xF) | ((c[..., l + 96] & 0xF) << 4)
+        qhOut[:, :, n2 * 32 + l] = ((c[..., l] >> 4) & 3) | (((c[..., l + 32] >> 4) & 3) << 2) \
+            | (((c[..., l + 64] >> 4) & 3) << 4) | (((c[..., l + 96] >> 4) & 3) << 6)
+
+    out = np.empty((rows, nb, 210), dtype=np.uint8)
+    out[..., 0:2] = d.view(np.uint8).reshape(rows, nb, 2)
+    out[..., 2:18] = sc.view(np.uint8).reshape(rows, nb, 16)
+    out[..., 18:146] = qlOut
+    out[..., 146:210] = qhOut
     return out.tobytes()

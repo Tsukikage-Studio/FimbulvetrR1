@@ -37,6 +37,8 @@ int fvSimdAvx2(const FvContext* ctx);
 int fvArchitecture(const FvContext* ctx);
 /* 1 when the KV cache stores fp16 rows (FIMBULVETR_KV_FP16=1). */
 int fvKvFp16(const FvContext* ctx);
+/* 1 when the KV cache stores Q4_0 block-quantized rows (FIMBULVETR_KV_Q4=1). */
+int fvKvQ4(const FvContext* ctx);
 /* Sliding window size in tokens (0 = full context; FIMBULVETR_KV_WINDOW=N). */
 int fvKvWindow(const FvContext* ctx);
 
@@ -45,7 +47,7 @@ int fvKvWindow(const FvContext* ctx);
  * fvModelInfo(); the library only writes fields that fit inside structSize, so
  * a newer library stays compatible with an older host layout. Returns 0 on
  * success, -1 when ctx/out is null or structSize is below the v1 layout size
- * (structSize + 15 fields). */
+ * (structSize + 16 fields). */
 typedef struct FvModelInfo {
     int structSize; /* caller-provided: sizeof(FvModelInfo) */
     int arch; /* 0 = frostmol, 1 = fimbulvetr */
@@ -63,6 +65,7 @@ typedef struct FvModelInfo {
     int kvFp16;
     int kvWindow;
     int weightsMapped; /* 1 = weights served from an mmap view */
+    int kvQ4; /* v1.1: 1 = Q4_0 block-quantized KV cache (FIMBULVETR_KV_Q4=1) */
 } FvModelInfo;
 
 int fvModelInfo(const FvContext* ctx, FvModelInfo* out);
@@ -136,6 +139,38 @@ void fvClearExpertStats(FvContext* ctx);
  * receives the largest observed abs difference (always 0 on scalar-only
  * builds, where the kernels are compared against themselves). */
 int fvKernelSelfTest(int* outSimdAvx2, double* outMaxAbsDiff);
+
+/* ---- P4 speculative decoding (greedy verification) ----
+ * Cycle protocol (host-driven): snapshot -> verify a draft batch -> accept the
+ * longest prefix that matches the greedy argmax -> either roll back to the
+ * accepted length or keep the batch. All entry points are safe to skip: a
+ * host that never calls them gets the plain fvForward/fvPrefill behavior. */
+
+/* Snapshot the mutable non-KV state (GDN recurrent matrices) before a draft
+ * cycle. Returns the KV position count to pass to fvSpecRollback, or -1 on
+ * error. One snapshot slot: a new call overwrites the previous one. */
+int fvSpecSnapshot(FvContext* ctx);
+
+/* Rewind the KV cache to `past` tokens and restore the last fvSpecSnapshot
+ * state. After a rollback the host must re-forward the actually emitted
+ * tokens from position `past`. Returns 0 on success, -1 on error. */
+int fvSpecRollback(FvContext* ctx, int past);
+
+/* Batched verification: forwards drafts[0..nDrafts) at absolute position
+ * startPos with every weight projection batched (weight rows streamed once
+ * for the whole batch; bit-identical to nDrafts sequential fvForward calls).
+ * outArgmax (may be null) receives nDrafts greedy argmax values: entry i is
+ * the greedy token predicted AFTER consuming drafts[0..i]. Returns the logits
+ * pointer of the LAST draft position (length fvVocabSize()), or NULL on
+ * error. The pointer stays valid until the next fvForward/fvPrefill/
+ * fvSpecVerify/fvReset/fvDestroy call. */
+const float* fvSpecVerify(FvContext* ctx, const int* drafts, int nDrafts, int startPos, int* outArgmax);
+
+/* PLE-style prefetch hint for the embedding rows (and untied lm_head rows) of
+ * ids[0..nIds): pages in the weight bytes before a batched forward. Pure
+ * performance hint; never changes numerical results. Returns 0 on success,
+ * -1 on error. */
+int fvPrefetchTokens(FvContext* ctx, const int* ids, int nIds);
 
 #ifdef __cplusplus
 }

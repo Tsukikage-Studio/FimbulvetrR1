@@ -21,7 +21,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
-from src.ggufWriter import GGML_F32, GGML_F16, GGML_Q4_0, GGML_Q4_K, GGML_Q8_0, GgufWriter, f16Bytes, f32Bytes
+from src.ggufWriter import GGML_F32, GGML_F16, GGML_Q4_0, GGML_Q4_K, GGML_Q6_K, GGML_Q8_0, GgufWriter, f16Bytes, f32Bytes
 
 QUANT_BACKEND = {
     "f32": (GGML_F32, 0),
@@ -29,6 +29,7 @@ QUANT_BACKEND = {
     "q4_0": (GGML_Q4_0, 2),
     "q8_0": (GGML_Q8_0, 7),
     "q4_k": (GGML_Q4_K, 14),
+    "q6_k": (GGML_Q6_K, 18),
 }
 
 # Default dense fixture size (kept stable: CI benchmarks compare against
@@ -69,6 +70,9 @@ def packBytes(quant, arr):
     if quant == "q4_0":
         from src.ggufWriter import q4_0Bytes
         return q4_0Bytes(arr)
+    if quant == "q6_k":
+        from src.ggufWriter import q6_kBytes
+        return q6_kBytes(arr)
     from src.ggufWriter import q4_kBytes
     return q4_kBytes(arr)
 
@@ -107,6 +111,21 @@ def buildFrostMol(args, w, rng, tokens, vocab):
     w.addU32("frostmol.context_length", ctx)
     if qkNorm:
         w.addU32("frostmol.attention.qk_norm", 1)
+    swa = int(getattr(args, "swaWindow", 0))
+    if swa > 0:
+        # Hybrid stack: odd layers slide with window N, even layers keep full
+        # attention (1:1 mix exercises both paths inside one fixture).
+        w.addU32("frostmol.attention.slide_window", 0)
+        for i in range(nLayer):
+            w.addU32("frostmol.attention.layer_%d.slide_window" % i, swa if (i % 2 == 1) else 0)
+    gdnStack = bool(getattr(args, "gdnStack", False))
+    # 3:1 GDN / full-attention hybrid stack (Qwen3-Next style): every 4th
+    # layer (i % 4 == 3) keeps full attention, the rest are GDN linear layers.
+    isGdn = [gdnStack and (i % 4 != 3) for i in range(nLayer)]
+    if gdnStack:
+        for i in range(nLayer):
+            if isGdn[i]:
+                w.addU32("frostmol.attention.layer_%d.gdn" % i, 1)
     writeTokenizerMeta(w, tokens)
 
     def add2D(name, outDim, inDim):
@@ -127,10 +146,30 @@ def buildFrostMol(args, w, rng, tokens, vocab):
         p = "blk.%d." % i
         add1D(p + "attn_norm.weight", d)
         add1D(p + "ffn_norm.weight", d)
-        add2D(p + "attn_q.weight", nHead * hd, d)
-        add2D(p + "attn_k.weight", nHeadKv * hd, d)
-        add2D(p + "attn_v.weight", nHeadKv * hd, d)
-        add2D(p + "attn_output.weight", d, nHead * hd)
+        if isGdn[i]:
+            # GDN layer: full-head q/k/v (no GQA), per-head sigmoid gates;
+            # no QK-Norm tensors, no RoPE (recurrence carries position).
+            # Gate weights are biased to -2 so sigmoid(g)~0.12: with the tiny
+            # fixture's unnormalized state the delta rule stays contractive
+            # and fp32 does not overflow even at long sequence lengths.
+            add2D(p + "attn_q.weight", nHead * hd, d)
+            add2D(p + "attn_k.weight", nHead * hd, d)
+            add2D(p + "attn_v.weight", nHead * hd, d)
+            add2D(p + "attn_output.weight", d, nHead * hd)
+            # Gate logit = w.h sums over d=512 entries, so a constant entry
+            # offset c shifts the logit by roughly c * sqrt(d) * rms(h) ~ 22c.
+            # c = -0.09 puts the logit near -2 (sigmoid ~ 0.12): the delta
+            # rule stays contractive and the tiny fixture's unnormalized
+            # state does not overflow fp32 at long sequence lengths.
+            gateW = (rng.standard_normal((nHead, d)) * 0.02 - 0.18).astype(np.float32)
+            betaW = (rng.standard_normal((nHead, d)) * 0.02 - 0.18).astype(np.float32)
+            w.addTensor(p + "attn_gate.weight", f32Bytes(gateW), [d, nHead], GGML_F32)
+            w.addTensor(p + "attn_beta.weight", f32Bytes(betaW), [d, nHead], GGML_F32)
+        else:
+            add2D(p + "attn_q.weight", nHead * hd, d)
+            add2D(p + "attn_k.weight", nHeadKv * hd, d)
+            add2D(p + "attn_v.weight", nHeadKv * hd, d)
+            add2D(p + "attn_output.weight", d, nHead * hd)
         add2D(p + "ffn_gate.weight", ffn, d)
         add2D(p + "ffn_up.weight", ffn, d)
         add2D(p + "ffn_down.weight", d, ffn)
@@ -145,22 +184,37 @@ def buildFrostMol(args, w, rng, tokens, vocab):
 
 
 def buildFimbulvetr(args, w, rng, tokens, vocab):
-    if args.quant not in ("f32", "f16"):
-        raise SystemExit("--arch fimbulvetr 夹具只支持 f32/f16（小维度不满足块量化对齐）")
+    if args.quant not in ("f32", "f16", "q8_0", "q4_k"):
+        raise SystemExit("--arch fimbulvetr fixture supports f32/f16/q8_0/q4_k (block-quant needs column "
+                         "dims aligned to 32/256; the default scale-1 dims are NOT aligned, use --fvScale >= 8)")
+    # Block-quant alignment guard: every 2D column dim (embedding / lora
+    # ranks / ffn dims) must satisfy the kernel's block alignment.
+    sc = max(1, int(getattr(args, "fvScale", 1)))
+    d = FV_EMBD * sc
+    hd = FV_KEY_DIM * sc
+    qLora = FV_Q_LORA_RANK * sc
+    kvLora = FV_KV_LORA_RANK * sc
+    vhd = FV_VAL_DIM * sc
+    ffnE = FV_EXPERT_FFN * sc
+    if args.quant in ("q8_0", "q4_k"):
+        block = 32 if args.quant == "q8_0" else 256
+        for name, v in (("embedding", d), ("q_lora", qLora), ("kv_lora", kvLora),
+                        ("value", FV_HEADS * vhd), ("expert_ffn", ffnE)):
+            if v % block != 0:
+                raise SystemExit("q8_0/q4_k needs %s dim %% %d == 0 (got %d); use a larger --fvScale"
+                                 % (name, block, v))
+    # --fvScale uniformly scales every MLA/MoE dimension (parity fixtures keep
+    # scale=1; larger scales produce bench-sized MoE workloads with the same
+    # structural relations: qk_nope = hd - rope, etc.).
     nLayer = FV_LAYERS
-    d = FV_EMBD
     nHead = FV_HEADS
-    hd = FV_KEY_DIM
-    ropeDim = FV_ROPE_DIM
+    ropeDim = FV_ROPE_DIM * sc
     qkNope = hd - ropeDim
-    vhd = FV_VAL_DIM
-    qLora = FV_Q_LORA_RANK
-    kvLora = FV_KV_LORA_RANK
-    denseFfn = FV_DENSE_FFN
+    denseFfn = FV_DENSE_FFN * sc
     nExp = FV_EXPERTS
     kUsed = FV_EXPERTS_USED
     nShared = FV_EXPERTS_SHARED
-    ffnE = FV_EXPERT_FFN
+    ffnE = FV_EXPERT_FFN * sc
     denseLayers = FV_DENSE_LAYERS
     ctx = FV_CTX
 
@@ -196,8 +250,20 @@ def buildFimbulvetr(args, w, rng, tokens, vocab):
         # Expert-major layout [nExpOut, outDim, inDim] flattened as [expert][out][in];
         # GGUF dims [in, out, nExpOut] with ne0 = input dim and ne2 = expert id.
         arr = (rng.standard_normal((nExpOut, outDim, inDim)) * scale).astype(np.float32)
-        data = f32Bytes(arr) if args.quant == "f32" else f16Bytes(arr)
+        if args.quant == "f32":
+            data = f32Bytes(arr)
+        elif args.quant == "f16":
+            data = f16Bytes(arr)
+        else:
+            # Block-quant each expert slice independently and concatenate.
+            data = b"".join(packBytes(args.quant, np.ascontiguousarray(arr[e]))
+                            for e in range(nExpOut))
         w.addTensor(name, data, [inDim, outDim, nExpOut], ggmlType)
+
+    def addRouter(name, nExpOut, inDim):
+        # Router logits must stay F32: the engine reads the gate matrix as raw floats.
+        arr = (rng.standard_normal((nExpOut, inDim)) * 0.2).astype(np.float32)
+        w.addTensor(name, f32Bytes(arr), [inDim, nExpOut], GGML_F32)
 
     def add1D(name, n, ones=True):
         arr = np.ones((n,), dtype=np.float32) if ones else (rng.standard_normal((n,)) * 0.02).astype(np.float32)
@@ -224,7 +290,7 @@ def buildFimbulvetr(args, w, rng, tokens, vocab):
             add2D(p + "ffn_up.weight", denseFfn, d)
             add2D(p + "ffn_down.weight", d, denseFfn)
         else:
-            add2D(p + "ffn_gate_inp.weight", nExp, d, scale=0.2)
+            addRouter(p + "ffn_gate_inp.weight", nExp, d)
             addExps(p + "ffn_gate_exps.weight", nExp, ffnE, d)
             addExps(p + "ffn_up_exps.weight", nExp, ffnE, d)
             addExps(p + "ffn_down_exps.weight", nExp, d, ffnE)
@@ -241,6 +307,12 @@ def main():
     ap.add_argument("--arch", choices=["frostmol", "fimbulvetr"], default="frostmol")
     ap.add_argument("--quant", choices=sorted(QUANT_BACKEND), default="q8_0")
     ap.add_argument("--qkNorm", action="store_true", help="frostmol only: add per-head Q/K RMSNorm")
+    ap.add_argument("--swaWindow", type=int, default=0,
+                    help="frostmol only: per-layer hybrid sliding window (odd layers use window N, even layers full)")
+    ap.add_argument("--gdnStack", action="store_true",
+                    help="frostmol only: 3:1 GDN / full-attention hybrid stack (layers with i%%4 != 3 are GDN)")
+    ap.add_argument("--fvScale", type=int, default=1,
+                    help="fimbulvetr only: uniform dimension scale for bench-sized MLA+MoE fixtures (parity keeps 1)")
     ap.add_argument("--layers", type=int, default=TINY_LAYERS)
     ap.add_argument("--embd", type=int, default=TINY_EMBD)
     ap.add_argument("--heads", type=int, default=TINY_HEADS)
@@ -263,9 +335,10 @@ def main():
 
     w.write(args.out)
     size = Path(args.out).stat().st_size
-    print("[tiny] %s (%.2f MB, arch=%s, quant=%s, vocab=%d, layers=%d, embd=%d, ctx=%d, qkNorm=%d)" % (
+    gdnCount = sum(1 for i in range(nLayer) if args.arch == "frostmol" and args.gdnStack and i % 4 != 3)
+    print("[tiny] %s (%.2f MB, arch=%s, quant=%s, vocab=%d, layers=%d, embd=%d, ctx=%d, qkNorm=%d, gdn=%d)" % (
         args.out, size / 1048576.0, args.arch, args.quant, vocab, nLayer, d, ctx,
-        1 if (args.arch == "frostmol" and args.qkNorm) else 0))
+        1 if (args.arch == "frostmol" and args.qkNorm) else 0, gdnCount))
 
 
 if __name__ == "__main__":

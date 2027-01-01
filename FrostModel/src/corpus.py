@@ -1,10 +1,10 @@
 ﻿# -*- coding: utf-8 -*-
-"""语料读取器：游戏攻略 CSV（text1/text2）与中文 parquet 文本流。"""
+"""Corpus readers: game-strategy CSV (text1/text2) and Chinese parquet text streams."""
 import csv
 
 
 def iterGameDocs(path):
-    """逐条产出 text1 + 换行 + text2 组合文本。"""
+    """Yield text1 + newline + text2 combined documents one by one."""
     with open(path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
@@ -15,7 +15,7 @@ def iterGameDocs(path):
 
 
 def iterGamePairs(path):
-    """逐条产出 (问题, 回答) 对。"""
+    """Yield (question, answer) pairs one by one."""
     with open(path, "r", encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:

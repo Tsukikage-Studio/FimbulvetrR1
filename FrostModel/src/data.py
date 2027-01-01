@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""memmap 二进制 token 数据：uint16 连续存放，随机取样固定长度窗口。"""
+"""memmap binary token data: stored contiguously as uint16, sampling fixed-length windows at random."""
 import numpy as np
 import torch
 

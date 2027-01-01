@@ -1,7 +1,7 @@
 ﻿# -*- coding: utf-8 -*-
-"""在语料抽样上自训 BPE 分词器（vocab 默认 32000）。
+"""Train a BPE tokenizer on a corpus sample (default vocab 32000).
 
-预分词规则与 Fimbulvetr C++ Tokenizer 完全一致（见 src/tok.py PRETOK_PATTERN）。
+The pretokenization rule is exactly identical to the Fimbulvetr C++ Tokenizer (see src/tok.py PRETOK_PATTERN).
 """
 import argparse
 import sys
@@ -51,7 +51,7 @@ def main():
                 return
 
     def tick():
-        """每 2 秒原地刷新一行短进度（\\r 回行首，行长 < 60 字符避免换行）。"""
+        """Refresh a short in-place progress line every 2 seconds (\\r returns to line start; line kept < 60 chars to avoid wrapping)."""
         now = time.time()
         if now - lastTick[0] >= 2:
             lastTick[0] = now

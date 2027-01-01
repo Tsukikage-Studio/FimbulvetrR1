@@ -1,5 +1,6 @@
 # Artifacts and datasets are never committed to the public repo.
 build/
+build-debug/
 __pycache__/
 *.pyc
 .venv/
@@ -7,6 +8,7 @@ data/
 checkpoints/
 export/
 bench-fixtures/
+bench-tmp/
 bench-result*.json
 *.pt
 *.gguf

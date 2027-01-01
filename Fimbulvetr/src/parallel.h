@@ -1,6 +1,10 @@
 ﻿#pragma once
-// 自旋优先的持久线程池：主线程与工作线程共同从原子队列领取小块任务（动态负载均衡，适配大小核）
-// 任务发布走 gen_ 原子序号；工作线程先自旋一小段时间再挂条件变量，避免每个 matvec 都唤醒 16 个线程
+// Spin-first persistent thread pool: the main thread and worker threads pull
+// small task chunks from an atomic queue together (dynamic load balancing,
+// suits hybrid big.LITTLE cores)
+// Task publishing goes through the gen_ atomic counter; workers spin for a
+// short while before blocking on the condition variable, so a single matvec
+// does not wake all 16 threads
 
 #include <atomic>
 #include <condition_variable>
@@ -38,7 +42,7 @@ public:
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
-    // 把 [0, n) 切成小块动态分派给所有线程（含主线程）
+    // Splits [0, n) into small chunks and dispatches them dynamically to all threads (main thread included)
     void parallelFor(int n, const std::function<void(int, int)>& fn) {
         if (n <= 0) return;
         if (nThreads_ <= 1 || n < 2) {
@@ -57,7 +61,7 @@ public:
         }
         cvWork_.notify_all();
 
-        runTask(); // 主线程也干活
+        runTask(); // the main thread works too
         active_.fetch_sub(1, std::memory_order_acq_rel);
         while (active_.load(std::memory_order_acquire) != 0) FROST_PAUSE();
         job_ = nullptr;

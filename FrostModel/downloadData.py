@@ -1,10 +1,10 @@
 ﻿# -*- coding: utf-8 -*-
-"""从 ModelScope 下载 FrostMol 训练语料到 data/raw/。
+"""Download FrostMol training corpus from ModelScope into data/raw/.
 
-默认下载：
-  - chinese-fineweb-edu 的 cci2 前 N 个 parquet 分片（默认 3 个，约 2.7GB）
-  - mushaoshuai/game_strategy 游戏攻略 QA（source.csv / test.csv）
-  - AI-ModelScope/alpaca-gpt4-data-zh 的 train.csv（SFT 用）
+Downloads by default:
+  - the first N cci2 parquet shards of chinese-fineweb-edu (default 3, ~2.7GB)
+  - mushaoshuai/game_strategy game-strategy QA (source.csv / test.csv)
+  - train.csv from AI-ModelScope/alpaca-gpt4-data-zh (for SFT)
 """
 import argparse
 import sys

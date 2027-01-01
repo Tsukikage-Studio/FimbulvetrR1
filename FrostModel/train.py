@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""FrostMol 预训练主循环：bf16 混合精度 + AdamW + 余弦退火 + 梯度累积 + 断点续训。"""
+"""FrostMol pretraining main loop: bf16 mixed precision + AdamW + cosine schedule + gradient accumulation + checkpoint resume."""
 import argparse
 import json
 import math
@@ -235,6 +235,8 @@ def main():
     ap.add_argument("--logEvery", type=int, default=20)
     ap.add_argument("--noCompile", action="store_true",
                     help="disable torch.compile (e.g. for debugging)")
+    ap.add_argument("--gradCheckpoint", action="store_true",
+                    help="activation checkpointing per block (frees per-layer score memory at ~30%% recompute)")
     ap.add_argument("--evalWindows", type=int, default=32,
                     help="fixed head windows of val.bin for in-loop eval; 0 = legacy random sampling (--evalIters)")
     ap.add_argument("--configJson", default="",
@@ -294,9 +296,11 @@ def main():
 
     model = FrostModel(cfg).to(device)
     nParams = model.numParams()
-    print("[train] preset=%s model: layers=%d dim=%d ffn=%d vocab=%d qkNorm=%d params=%.2fM device=%s" % (
+    for blk in model.blocks:
+        blk.gradCheckpoint = bool(args.gradCheckpoint)
+    print("[train] preset=%s model: layers=%d dim=%d ffn=%d vocab=%d qkNorm=%d params=%.2fM device=%s gradCheckpoint=%d" % (
         args.preset, cfg.nLayer, cfg.nEmbd, cfg.nFfn, cfg.vocabSize, 1 if cfg.qkNorm else 0,
-        nParams / 1e6, device), flush=True)
+        nParams / 1e6, device, 1 if args.gradCheckpoint else 0), flush=True)
 
     decay, noDecay = [], []
     for n, p in model.named_parameters():
@@ -399,7 +403,7 @@ def main():
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                     _, loss = model(x, y)
                 (loss / args.gradAccum).backward()
-                runLoss += float(loss.detach()) / args.gradAccum
+                runLoss += float(loss.detach())
                 runCount += 1
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             optimizer.step()
@@ -413,6 +417,9 @@ def main():
                 dt = max(now - lastLog, 1e-6)
                 tokPerSec = (tokensSeen - logTokens) / dt
                 etaH = (maxSteps - step) * tokensPerStep / max(tokPerSec, 1e-6) / 3600.0
+                # runLoss accumulates raw micro losses over the whole window
+                # since the last log (logging happens every logEvery steps),
+                # so the reported value is the mean microbatch loss.
                 lossNow = runLoss / max(runCount, 1)
                 print("[step %d/%d] loss %.4f lr %.2e tok/s %.0f elapsed %.0fmin eta %.1fh" % (
                     step, maxSteps, lossNow, lr, tokPerSec, (now - t0) / 60.0, etaH), flush=True)

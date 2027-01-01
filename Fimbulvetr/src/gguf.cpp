@@ -115,7 +115,7 @@ struct Reader {
     }
 };
 
-// GGUF 元数据类型：0 UINT8 1 INT8 2 UINT16 3 INT16 4 UINT32 5 INT32
+// GGUF metadata types: 0 UINT8 1 INT8 2 UINT16 3 INT16 4 UINT32 5 INT32
 // 6 FLOAT32 7 BOOL 8 STRING 9 ARRAY 10 UINT64 11 INT64 12 FLOAT64
 void readKvValue(Reader& r, GgufValue& v) {
     uint32_t type = r.read<uint32_t>();
@@ -250,7 +250,7 @@ void GgufFile::load(const std::string& path) {
     if (off > size_) throw std::runtime_error("GGUF 数据区偏移越界");
     dataOffset_ = off;
 
-    // 校验每个张量数据区不越界
+    // Validate that every tensor data region stays in bounds
     for (const auto& [name, t] : tensors_) {
         if (dataOffset_ + t.offset + t.nBytes > size_)
             throw std::runtime_error("张量数据越界: " + name);
@@ -313,4 +313,37 @@ const GgufTensor& GgufFile::tensor(const std::string& name) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) throw std::runtime_error("缺少张量: " + name);
     return it->second;
+}
+
+void GgufFile::prefetchRange(size_t offset, size_t bytes) const {
+    // PLE-style asynchronous prefetch hint. Pure performance: reads through
+    // data_ behave identically whether or not the hint ran. Page-align the
+    // range so both platform APIs get valid arguments.
+    if (!mapped_ || bytes == 0) return;
+    if (offset >= size_) return;
+    if (bytes > size_ - offset) bytes = size_ - offset;
+    const size_t page = 4096;
+    const size_t start = offset / page * page;
+    const size_t end = ((offset + bytes) + page - 1) / page * page;
+    const size_t len = (end > size_ ? size_ : end) - start;
+    if (len == 0) return;
+    const void* addr = data_ + start;
+#ifdef _WIN32
+    // PrefetchVirtualMemory is Win8+; resolve dynamically so the binary still
+    // loads on Windows 7 (the hint then silently degrades to a no-op).
+    using PrefetchFn = BOOL(WINAPI *)(HANDLE, ULONG, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static PrefetchFn fn = []() -> PrefetchFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory")) : nullptr;
+    }();
+    if (!fn) return;
+    WIN32_MEMORY_RANGE_ENTRY entry{};
+    entry.VirtualAddress = const_cast<void*>(addr);
+    entry.NumberOfBytes = len;
+    fn(GetCurrentProcess(), 1, &entry, 0);
+#else
+    // madvise requires a page-aligned mapping address; our mapping starts at
+    // the file start so data_ itself is page-aligned.
+    ::madvise(const_cast<void*>(addr), len, MADV_WILLNEED);
+#endif
 }
