@@ -197,6 +197,13 @@ int fvSessionCount(const FvContext* ctx);
  * the active selection. -1 on a bad index. */
 int fvSessionPast(const FvContext* ctx, int idx);
 
+/* Free one session's KV/GDN storage and reset its bookkeeping (position
+ * counter, locked prefix). The session index stays valid: its rows are
+ * reallocated lazily on the next forward/prefill, so the memory of an idle
+ * session pool scales with ACTIVE sessions only. Returns 0 on success, -1 on
+ * a bad index or error. */
+int fvReleaseSession(FvContext* ctx, int idx);
+
 /* One batched decode step: forwards tokenIds[t] at startPos[t] for session
  * sessionIdx[t], t in [0, nB). Embedding, per-layer projections, dense FFN
  * and lm_head stream their weights once for the whole batch; attention,

@@ -121,7 +121,7 @@ fimbulvetr.exe -m <model.gguf> --ids 1,2,3,4 --dump-logits
 | `--dump-logits` | 打印最后一个输入位置的 logits（配合 `--ids` 对拍） | off |
 | `--selftest` | SIMD/标量内核数值对比 | off |
 
-## 用法（OpenAI 兼容服务，阶段二）
+## 用法（OpenAI 兼容服务，阶段二/三）
 
 ```bash
 cmake --build build --config Release --target fimbulvetr_shared   # 产出 fimbulvetr.dll
@@ -134,7 +134,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 ```
 
 - 端点：`POST /v1/chat/completions`（ChatML 模板，`stream:true` 走 SSE）、`POST /v1/completions`（裸 prompt）、`GET /v1/models`、`GET /health`（含 active 会话数与吞吐统计）。
-- 并发模型：单调度线程独占引擎——排队请求逐个 prefill 入槽，活跃会话经 `fvBatchStep` 一起批量步进（阶段一入口）；HTTP 线程只排队/等各自队列（ctypes 调用期间释放 GIL）。
+- 并发模型（continuous batching）：单调度线程独占引擎，每轮循环 = 接纳排队请求入空槽 → 每个 prefilling 作业推进一个 chunk（`--prefill-chunk`，默认 128，长 prompt 与解码步交错、不再阻塞短请求）→ 活跃会话经 `fvBatchStep` 批量步进；作业完成即 `fvReleaseSession` 释放槽位存储，内存随活跃会话伸缩。HTTP 线程只排队/等各自队列（ctypes 调用期间释放 GIL）。
 - 采样：greedy（`temperature:0`）+ temperature/top-k/top-p（np.random 逆 CDF，逐请求 `seed` 可复现）；贪心跨请求确定性已验证。
 - 会话槽数 `--sessions` 即 P5 批量宽度；请求超过 `prompt + max_tokens <= ctx` 约束时返回 400。
 
@@ -181,7 +181,7 @@ int main(void) {
 - `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`：词表查询（token 串→id、是否特殊 token、原始词表串；`fvRawToken` 缓冲约定同 `fvDecode`：空结果返回 0，非空且缓冲不足返回负的所需大小）。
 - `int fvKernelSelfTest(&simd, &maxErr)`：SIMD vs 标量内核自检（无需模型，`--selftest` 经此调用；容差 `maxAbsDiff < 2e-3`，纯标量主机 `maxErr` 恒为 0）。
 - 环境变量：`FIMBULVETR_KV_FP16=1` 启用 fp16 KV cache（约减半缓存读写）；`FIMBULVETR_KV_Q4=1` 启用 Q4_0 块量化 KV cache（约减半 fp16 的存储，见下）；`FIMBULVETR_KV_WINDOW=N` 启用最后 N token 的滑窗注意力（环形缓冲）；三者可经 `fvKvFp16` / `fvKvQ4` / `fvKvWindow` 查询实际生效值。
-- 多会话批量解码（并发）：`fvSetSessions(ctx, N)` 分配 N 路独立会话（各自 KV cache / 锁定前缀 / 位置），`fvSelectSession(ctx, i)` 切换上面单会话接口的作用对象，`fvSessionPast(ctx, i)` 查任意会话位置；`fvBatchStep(ctx, sessionIdx, tokenIds, startPos, nB, outLogits, outArgmax)` 把每会话一个 token 放进**一次权重流**批量步进（结果与逐会话顺序 `fvForward` 逐位一致），是并发吞吐的关键入口。CLI 用 `--batch-bench N` 实测两模式的 tok/s 对比。
+- 多会话批量解码（并发）：`fvSetSessions(ctx, N)` 分配 N 路独立会话（各自 KV cache / 锁定前缀 / 位置），`fvSelectSession(ctx, i)` 切换上面单会话接口的作用对象，`fvSessionPast(ctx, i)` 查任意会话位置；`fvBatchStep(ctx, sessionIdx, tokenIds, startPos, nB, outLogits, outArgmax)` 把每会话一个 token 放进**一次权重流**批量步进（结果与逐会话顺序 `fvForward` 逐位一致），是并发吞吐的关键入口。CLI 用 `--batch-bench N` 实测两模式的 tok/s 对比。**惰性分配**：池会话的 KV 存储在首次写缓存时才分配（`fvReleaseSession(ctx, i)` 释放指定会话的存储并复位簿记，槽位保留、下次前向惰性重分配）——空闲池内存只随活跃会话伸缩，服务端在作业完成时调用它归还槽位。
 
 ## 正确性要点
 

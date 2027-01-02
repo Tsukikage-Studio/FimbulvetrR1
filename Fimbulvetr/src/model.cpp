@@ -383,7 +383,7 @@ void FrostMolModel::loadFimbulvetr(int maxCtx) {
     readLayerWindows(arch);
 }
 
-void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv) {
+void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv, bool withStorage) {
     if (cfg_.kvWindow >= cfg_.nCtx) cfg_.kvWindow = 0;
     kv.assign((size_t)cfg_.nLayer, LayerState{});
     const size_t rowLen = (size_t)cfg_.kvRowLen;
@@ -398,7 +398,7 @@ void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv) {
         if (layers_[(size_t)l].mixer == MixerKind::Gdn) {
             st.window = 0;
             st.slots = 0;
-            st.gdnState.assign((size_t)cfg_.nHead * (size_t)cfg_.headDim * (size_t)cfg_.headDim, 0.f);
+            if (withStorage) st.gdnState.assign((size_t)cfg_.nHead * (size_t)cfg_.headDim * (size_t)cfg_.headDim, 0.f);
             continue;
         }
         // Effective window: the env-forced global window wins, otherwise the
@@ -408,6 +408,10 @@ void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv) {
         st.window = w;
         st.slots = w > 0 ? w : cfg_.nCtx;
         minSlots = std::min(minSlots, st.slots);
+        // P5 lazy allocation: withStorage=false fills the window/slots metadata
+        // only; the row vectors stay empty until cacheWriteRow touches them
+        // (ensureLayerStorage). Keeps an idle session pool memory-free.
+        if (!withStorage) continue;
         const size_t elems = (size_t)st.slots * rowLen;
         if (cfg_.kvQ4) {
             st.rows4.assign((size_t)st.slots * q4RowBlocks * 18, 0);
@@ -421,6 +425,48 @@ void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv) {
     }
     // Prefix-fit budget: every layer must be able to hold the prefix rows.
     cfg_.kvSlots = minSlots;
+}
+
+void FrostMolModel::ensureLayerStorage(LayerState& st) {
+    // Allocate this layer's row storage for the configured mode on first touch
+    // (P5 lazy allocation); a no-op when storage already exists. GDN layers
+    // allocate their recurrent matrix instead (windows/slots metadata is set
+    // eagerly in allocLayerStateArray, so the layer kind is derivable here).
+    if (!st.gdnState.empty() || st.slots == 0) return;
+    const size_t elems = (size_t)st.slots * (size_t)cfg_.kvRowLen;
+    if (cfg_.kvQ4) {
+        if (st.rows4.empty()) st.rows4.assign(st.slots * ((size_t)cfg_.kvRowLen + 31) / 32 * 18, 0);
+    } else if (cfg_.kvFp8) {
+        if (st.rows8.empty()) st.rows8.assign(elems, 0);
+    } else if (cfg_.kvFp16) {
+        if (st.rows16.empty()) st.rows16.assign(elems, 0);
+    } else {
+        if (st.rows32.empty()) st.rows32.assign(elems, 0.f);
+    }
+}
+
+int FrostMolModel::releaseSession(int idx) {
+    // Free one session's storage and reset its bookkeeping (P5): the slot
+    // stays valid and lazily reallocates on the next cache write, so the
+    // memory footprint of an idle pool follows its ACTIVE sessions.
+    if (idx < 0 || idx >= (int)states_.size()) return -1;
+    ModelState& sess = states_[(size_t)idx];
+    for (LayerState& st : sess.kv) {
+        std::vector<float>().swap(st.rows32);
+        std::vector<uint16_t>().swap(st.rows16);
+        std::vector<uint8_t>().swap(st.rows8);
+        std::vector<uint8_t>().swap(st.rows4);
+        std::vector<float>().swap(st.snap32);
+        std::vector<uint16_t>().swap(st.snap16);
+        std::vector<uint8_t>().swap(st.snap8);
+        std::vector<uint8_t>().swap(st.snap4);
+        std::vector<float>().swap(st.gdnState);
+        std::vector<float>().swap(st.gdnSnap);
+    }
+    sess.nPast = 0;
+    sess.prefixLen = 0;
+    std::vector<float>().swap(sess.prefixLogits);
+    return 0;
 }
 
 void FrostMolModel::allocScratch() {
@@ -585,6 +631,7 @@ int FrostMolModel::slotOf(const LayerState& st, int pos) const {
 }
 
 void FrostMolModel::cacheWriteRow(LayerState& st, int slot, const float* row) {
+    ensureLayerStorage(st); // P5 lazy allocation: first write allocates the rows
     const int rowLen = cfg_.kvRowLen;
     if (cfg_.kvQ4) {
         // Whole 32-value blocks quantized straight from the row; a partial
@@ -821,7 +868,12 @@ void FrostMolModel::mixGdn(int layer, int pos, ModelState& sess) {
         gdnBeta_[(size_t)h] = 1.0f / (1.0f + expf(-gdnBeta_[(size_t)h]));   // delta-rule learning rate
     }
 
-    float* S = sess.kv[(size_t)layer].gdnState.data();
+    LayerState& gst = sess.kv[(size_t)layer];
+    // P5 lazy allocation: a released pool session reallocates its recurrent
+    // matrix here on the first step after release.
+    if (gst.gdnState.empty()) gst.gdnState.assign((size_t)cfg_.nHead * (size_t)cfg_.headDim * (size_t)cfg_.headDim, 0.f);
+    float* S = gst.gdnState.data();
+
     const float* k = gdnKv_.data();
     const float* v = gdnKv_.data() + (size_t)nHead * (size_t)hd;
     // Heads are independent (each owns its own S slice), so the state update
@@ -1331,7 +1383,7 @@ int FrostMolModel::allocSessions(int n) {
     if (n < 1) n = 1;
     const size_t oldCount = states_.size();
     states_.resize((size_t)n);
-    for (size_t i = oldCount; i < states_.size(); i++) allocLayerStateArray(states_[i].kv);
+    for (size_t i = oldCount; i < states_.size(); i++) allocLayerStateArray(states_[i].kv, false);
     if (active_ >= (int)states_.size()) active_ = 0;
     return (int)states_.size();
 }

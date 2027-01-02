@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """OpenAI-compatible HTTP server over the Fimbulvetr C ABI (ctypes, stdlib only).
 
-Glue layer of the P5 concurrency roadmap stage 2: one engine process serves N
+Glue layer of the P5 concurrency roadmap stage 3: one engine process serves N
 concurrent sessions through fvBatchStep (a single weight pass per layer for
 the whole active batch), exposing the familiar endpoints:
 
@@ -10,9 +10,12 @@ the whole active batch), exposing the familiar endpoints:
   GET  /v1/models, GET /health
 
 Design notes:
-- A single scheduler thread owns the engine (it is not thread-safe): it admits
-  queued requests (prefill), runs fvBatchStep for all active sessions, samples
-  the next token per session and pushes pieces to per-job output queues.
+- A single scheduler thread owns the engine (it is not thread-safe). Each
+  loop iteration admits queued jobs into free slots, advances every
+  still-prefilling job by ONE chunk (continuous batching: long prompts are
+  sliced so they no longer stall the decode loop), then runs fvBatchStep for
+  all decoding sessions and samples the next token per session. Finished
+  jobs call fvReleaseSession, so slot memory scales with ACTIVE sessions.
 - ctypes releases the GIL while inside C calls, so the HTTP handler threads
   never block the decode loop (they only wait on their own queue).
 - numpy is used for sampling when available (a 64k-vocab softmax per token per
@@ -87,6 +90,8 @@ class Fv:
         lib.fvSelectSession.restype = c.c_int
         lib.fvSessionPast.argtypes = [c.c_void_p, c.c_int]
         lib.fvSessionPast.restype = c.c_int
+        lib.fvReleaseSession.argtypes = [c.c_void_p, c.c_int]
+        lib.fvReleaseSession.restype = c.c_int
         lib.fvBatchStep.argtypes = [c.c_void_p, c.POINTER(c.c_int), c.POINTER(c.c_int),
                                     c.POINTER(c.c_int), c.c_int, c.POINTER(c.c_float),
                                     c.POINTER(c.c_int)]
@@ -174,14 +179,32 @@ class Engine:
         self.fv.lib.fvSetPrefix(self.handle, None, 0)
 
     def prefill(self, idx: int, ids: list):
-        """Prefill one session's prompt; returns (last-token logits copy, past)."""
+        """Prefill one session's whole prompt in a single call; returns
+        (last-token logits copy, past)."""
+        return self.prefill_chunk(idx, ids, 0, len(ids), True)
+
+    def prefill_chunk(self, idx: int, ids: list, start: int, end: int, want_logits: bool):
+        """Feed ids[start:end] into session idx's KV cache (chunked prefill).
+        start == 0 resets the session first. Intermediate chunks skip the
+        logits copy; the final chunk returns (last-token logits, past)."""
         self.select(idx)
-        self.clear_prefix()
-        self.reset()
-        arr = (ctypes.c_int * len(ids))(*ids)
-        if not self.fv.lib.fvPrefill(self.handle, arr, len(ids), 0):
+        if start == 0:
+            self.clear_prefix()
+            self.reset()
+        chunk = ids[start:end]
+        arr = (ctypes.c_int * len(chunk))(*chunk)
+        ptr = self.fv.lib.fvPrefill(self.handle, arr, len(chunk), start)
+        if not ptr:
             raise RuntimeError("fvPrefill failed for session %d" % idx)
-        return self.fv.logits_copy(self.handle, self.vocab), self.fv.lib.fvPast(self.handle)
+        if want_logits:
+            return self.fv.logits_copy(self.handle, self.vocab), self.fv.lib.fvPast(self.handle)
+        return None, self.fv.lib.fvPast(self.handle)
+
+    def release(self, idx: int):
+        """Free a session's KV storage (fvReleaseSession): the slot stays
+        valid and lazily reallocates on its next use."""
+        if self.fv.lib.fvReleaseSession(self.handle, idx) != 0:
+            raise RuntimeError("fvReleaseSession(%d) failed" % idx)
 
     def batch_step(self, idxs: list, toks: list, poss: list):
         """One batched decode step; returns logits rows [n][vocab] (copies)."""
@@ -275,7 +298,7 @@ def sample_token(logits, temp: float, top_k: int, top_p: float, rng: random.Rand
 
 class Job:
     __slots__ = ("ids", "pos", "tok", "gen", "max_new", "temp", "top_k",
-                 "top_p", "stop_ids", "rng", "out_q", "finish")
+                 "top_p", "stop_ids", "rng", "out_q", "finish", "pf_pos")
 
     def __init__(self, ids, max_new, temp, top_k, top_p, stop_ids, seed):
         self.ids = ids
@@ -290,21 +313,27 @@ class Job:
         self.rng = random.Random(seed)
         self.out_q = queue.Queue()
         self.finish = None  # "stop" | "length" | error message string
+        self.pf_pos = 0     # prompt tokens already pushed into the cache
 
 
 class Scheduler(threading.Thread):
-    """Owns the engine exclusively. Admits queued jobs (prefill) and steps all
-    active sessions together through fvBatchStep; per-job output queues carry
-    ("tok", id) tuples and a final None sentinel."""
+    """Owns the engine exclusively (stage 3 continuous batching). Each loop
+    pass: admit queued jobs into free slots, advance every prefilling job by
+    ONE chunk (long prompts interleave with decode instead of stalling it),
+    then fvBatchStep all decoding sessions together. Finished jobs are
+    released (fvReleaseSession) so slot memory follows active sessions; the
+    per-job output queues carry ("tok", id) tuples and a final None sentinel."""
 
-    def __init__(self, engine: Engine, log=print):
+    def __init__(self, engine: Engine, prefill_chunk: int = 128, log=print):
         super().__init__(daemon=True, name="fv-scheduler")
         self.engine = engine
         self.log = log
+        self.chunk = max(1, prefill_chunk)
         self.pending = queue.Queue()
-        self.active = {}  # slot -> Job
+        self.active = {}     # slot -> Job (decoding)
+        self.prefilling = {} # slot -> Job (prompt still being pushed)
         self.lock = threading.Lock()
-        self.stats = {"requests": 0, "batch_steps": 0, "tokens": 0}
+        self.stats = {"requests": 0, "batch_steps": 0, "tokens": 0, "prefill_chunks": 0}
 
     def submit(self, job: Job) -> int:
         with self.lock:
@@ -313,27 +342,42 @@ class Scheduler(threading.Thread):
         self.pending.put((jid, job))
         return jid
 
+    def _free_slots(self):
+        used = set(self.active) | set(self.prefilling)
+        return [s for s in range(self.engine.sessions) if s not in used]
+
+    def _finish_job(self, slot: int, job: Job, reason: str):
+        job.finish = reason
+        job.out_q.put(None)
+        try:
+            self.engine.release(slot)
+        except Exception as e:
+            self.log("[scheduler] release(slot %d) failed: %r" % (slot, e))
+
     def run(self):
         while True:
             try:
                 self._admit()
-                if not self.active:
+                self._advance_prefill()
+                if self.active:
+                    self._step_active()
+                elif not self.prefilling:
                     # Idle: poll instead of blocking on the queue — a blocking get
                     # here would consume a just-submitted job and drop it (the
                     # tuple is taken out before _admit ever sees it).
                     time.sleep(0.02)
-                    continue
-                self._step_active()
             except Exception as e:  # never let the thread die holding jobs
                 self.log("[scheduler] error: %r" % (e,))
-                for job in list(self.active.values()):
-                    job.finish = "internal error: %s" % (e,)
-                    job.out_q.put(None)
+                for jobs in (self.active, self.prefilling):
+                    for job in jobs.values():
+                        job.finish = "internal error: %s" % (e,)
+                        job.out_q.put(None)
                 self.active.clear()
+                self.prefilling.clear()
                 time.sleep(0.05)
 
     def _admit(self):
-        while len(self.active) < self.engine.sessions:
+        for slot in self._free_slots():
             try:
                 _, job = self.pending.get_nowait()
             except queue.Empty:
@@ -342,22 +386,49 @@ class Scheduler(threading.Thread):
                 job.finish = "prompt + max_tokens exceed context"
                 job.out_q.put(None)
                 continue
-            slot = next(s for s in range(self.engine.sessions) if s not in self.active)
-            logits, past = self.engine.prefill(slot, job.ids)
-            job.pos = past
-            # The first generated token comes from the prompt's last logits.
-            job.tok = sample_token(logits, job.temp, job.top_k, job.top_p, job.rng)
-            job.gen = 1
-            self.stats["tokens"] += 1
-            job.out_q.put(("tok", job.tok))
-            if job.tok in job.stop_ids:
-                job.finish = "stop"
-            elif job.gen >= job.max_new:
-                job.finish = "length"
-            if job.finish:
-                job.out_q.put(None)
+            # First chunk: whole short prompts finish right here; long ones
+            # park in self.prefilling and advance one chunk per loop pass.
+            end = min(len(job.ids), self.chunk)
+            if end >= len(job.ids):
+                logits, past = self.engine.prefill_chunk(slot, job.ids, 0, end, True)
+                self._promote(slot, job, logits, past)
             else:
-                self.active[slot] = job
+                self.engine.prefill_chunk(slot, job.ids, 0, end, False)
+                job.pf_pos = end
+                self.stats["prefill_chunks"] += 1
+                self.prefilling[slot] = job
+
+    def _promote(self, slot: int, job: Job, logits, past):
+        """A prompt finished prefilling: sample the first token from the last
+        prompt logits, deliver it and either finish or start decoding."""
+        job.pos = past
+        job.tok = sample_token(logits, job.temp, job.top_k, job.top_p, job.rng)
+        job.gen = 1
+        self.stats["tokens"] += 1
+        job.out_q.put(("tok", job.tok))
+        if job.tok in job.stop_ids:
+            self._finish_job(slot, job, "stop")
+        elif job.gen >= job.max_new:
+            self._finish_job(slot, job, "length")
+        else:
+            self.active[slot] = job
+
+    def _advance_prefill(self):
+        # One chunk per prefilling job per pass: decode steps keep running
+        # between chunks, so a 4k-token prompt cannot head-of-line-block a
+        # 4-token one. Chunked and whole-prompt prefill produce identical
+        # caches (fvPrefill writes rows at absolute positions).
+        for slot, job in list(self.prefilling.items()):
+            end = min(len(job.ids), job.pf_pos + self.chunk)
+            last = end >= len(job.ids)
+            logits, past = self.engine.prefill_chunk(slot, job.ids, job.pf_pos, end, last)
+            self.stats["prefill_chunks"] += 1
+            self.prefilling.pop(slot)
+            if last:
+                self._promote(slot, job, logits, past)
+            else:
+                job.pf_pos = end
+                self.prefilling[slot] = job
 
     def _step_active(self):
         slots = sorted(self.active)
@@ -375,12 +446,11 @@ class Scheduler(threading.Thread):
             job.tok = nxt
             job.out_q.put(("tok", nxt))
             if nxt in job.stop_ids:
-                job.finish = "stop"
-            elif job.gen >= job.max_new:
-                job.finish = "length"
-            if job.finish:
                 self.active.pop(s)
-                job.out_q.put(None)
+                self._finish_job(s, job, "stop")
+            elif job.gen >= job.max_new:
+                self.active.pop(s)
+                self._finish_job(s, job, "length")
 
 
 # ---------------------------------------------------------------------------
@@ -562,15 +632,18 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--sessions", type=int, default=8, help="concurrent session slots")
+    ap.add_argument("--prefill-chunk", type=int, default=128,
+                    help="prompt tokens pushed per scheduler pass (chunked prefill)")
     ap.add_argument("--threads", type=int, default=0, help="engine threads (0 = auto)")
     ap.add_argument("--max-ctx", type=int, default=0, help="override context length (0 = GGUF value)")
     args = ap.parse_args()
 
     global STATE
     engine = Engine(args.dll, args.model, args.threads, args.sessions, args.max_ctx)
-    print("[server] model=%s vocab=%d ctx=%d sessions=%d threads=%d avx2-check=n/a"
-          % (args.model, engine.vocab, engine.n_ctx, engine.sessions, args.threads or 0))
-    sched = Scheduler(engine, log=print)
+    print("[server] model=%s vocab=%d ctx=%d sessions=%d prefill_chunk=%d threads=%d"
+          % (args.model, engine.vocab, engine.n_ctx, engine.sessions, args.prefill_chunk,
+             args.threads or 0))
+    sched = Scheduler(engine, prefill_chunk=args.prefill_chunk, log=print)
     sched.start()
     STATE = ServerState(engine, sched, model_id=args.model.replace("\\", "/").split("/")[-1])
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
