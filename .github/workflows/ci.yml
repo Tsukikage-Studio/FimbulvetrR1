@@ -4,7 +4,9 @@
 #
 # CI keeps the training-side self-tests and the inference engine build/test/
 # benchmark green on Linux, Windows and macOS without shipping large weights:
-# the engine jobs synthesize a deterministic tiny GGUF fixture at runtime.
+# the engine jobs synthesize a deterministic tiny GGUF fixture at runtime and
+# upload the built binaries (CLI / C host selftest / shared ABI library) plus
+# the benchmark result as per-OS artifacts.
 name: CI
 
 on:
@@ -128,6 +130,20 @@ jobs:
           name: bench-result-${{ runner.os }}
           path: bench-result-${{ runner.os }}.json
           if-no-files-found: ignore
+      - name: Upload C++ build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fimbulvetr-build-${{ runner.os }}
+          path: |
+            Fimbulvetr/build/fimbulvetr
+            Fimbulvetr/build/host_selftest
+            Fimbulvetr/build/libfimbulvetr.so*
+            Fimbulvetr/build/Release/fimbulvetr.exe
+            Fimbulvetr/build/Release/fimbulvetr.dll
+            Fimbulvetr/build/Release/fimbulvetr.lib
+            Fimbulvetr/build/Release/host_selftest.exe
+          if-no-files-found: error
 
   engine-macos:
     # Lightweight macOS job on the x86_64 runner (macos-latest is arm64 and
@@ -159,3 +175,13 @@ jobs:
           ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4
           ./Fimbulvetr/build/host_selftest bench-fixtures/parity-fimbulvetr.gguf 4
           FIMBULVETR_KV_FP16=1 ./Fimbulvetr/build/host_selftest bench-fixtures/tiny-q8_0.gguf 4
+      - name: Upload C++ build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fimbulvetr-build-macOS
+          path: |
+            Fimbulvetr/build/fimbulvetr
+            Fimbulvetr/build/host_selftest
+            Fimbulvetr/build/libfimbulvetr.dylib
+          if-no-files-found: error
