@@ -38,7 +38,7 @@ bool mapFileReadOnly(const std::string& path, const uint8_t** data, size_t* size
     int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), nullptr, 0);
     if (wlen > 0) {
         std::wstring wpath((size_t)wlen, L'\0');
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), wpath.data(), wlen);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), &wpath[0], wlen);
         fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     } else {
@@ -251,9 +251,9 @@ void GgufFile::load(const std::string& path) {
     dataOffset_ = off;
 
     // Validate that every tensor data region stays in bounds
-    for (const auto& [name, t] : tensors_) {
-        if (dataOffset_ + t.offset + t.nBytes > size_)
-            throw std::runtime_error("张量数据越界: " + name);
+    for (const auto& entry : tensors_) {
+        if (dataOffset_ + entry.second.offset + entry.second.nBytes > size_)
+            throw std::runtime_error("张量数据越界: " + entry.first);
     }
 
     auto archIt = kv_.find("general.architecture");

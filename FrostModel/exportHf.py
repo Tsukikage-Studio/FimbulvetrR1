@@ -129,6 +129,7 @@ def hfStateDict(cfg, sd):
     # Rename FrostModel keys into HF naming, layer by layer. Two targets:
     # Llama (plain GQA frostmol) and DeepseekV2 (MLA fimbulvetr).
     out = {}
+    renames = MLA_PER_LAYER_RENAMES
     for k, v in sd.items():
         if k in RENAME_MAP_TEMPLATE:
             out[RENAME_MAP_TEMPLATE[k]] = v.contiguous().clone()
@@ -310,7 +311,7 @@ def writeTokenizer(outDir, tokenizerPath):
 
 
 @torch.no_grad()
-def parityCheck(outDir, model, device="cpu"):
+def parityCheck(outDir, model):
     # Same random batch through both implementations; fp32 eager attention on
     # both sides so the only difference is kernel ordering -> expect <=1e-4.
     # Eager also avoids SDPA/flash backends rejecting v_head_dim != qk dim.

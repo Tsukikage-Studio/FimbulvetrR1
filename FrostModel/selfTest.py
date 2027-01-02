@@ -3,6 +3,7 @@
 import random
 import sys
 from pathlib import Path
+from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src import tok as tokUtil
@@ -152,12 +153,13 @@ def testDpo():
         piLp = sequenceLogProbs(policy(x), y)
         loss, margins, acc = dpoLoss(piLp[:2], piLp[2:], refLp[:2], refLp[2:], beta=0.1)
         l1 = float(loss)
-    ok &= math.isfinite(l0) and math.isfinite(l1) and l1 < l0
+    ok &= l0 is not None and math.isfinite(l0) and math.isfinite(l1) and l1 < l0
     print("[selfTest] dpo (loss %.4f -> %.4f): %s" % (l0, l1, "PASS" if ok else "FAIL"))
     return ok
 
 
 def testQkNorm():
+    from src.model import Attention, Block
     try:
         import torch
     except Exception as e:
@@ -180,15 +182,16 @@ def testQkNorm():
     m = FrostModel(tinyCfg)
     sd = m.state_dict()
     ok &= "blocks.0.attn.qNorm" in sd and "blocks.0.attn.kNorm" in sd
+    attn = cast(Attention, cast(Block, m.blocks[0]).attn)
     x = torch.randint(0, 128, (2, 16))
     y = torch.randint(0, 128, (2, 16))
     _, loss = m(x, y)
     loss.backward()
-    ok &= bool(torch.isfinite(loss)) and m.blocks[0].attn.qNorm.grad is not None
+    ok &= bool(torch.isfinite(loss)) and attn.qNorm.grad is not None
     # The norm weight must actually participate in the forward graph.
     with torch.no_grad():
         before = m(x)
-        m.blocks[0].attn.qNorm.zero_()
+        attn.qNorm.zero_()
         after = m(x)
     ok &= float((before - after).abs().max()) > 1e-4
     print("[selfTest] qk-norm + 300m-deep preset (params %.2fM): %s" % (total / 1e6, "PASS" if ok else "FAIL"))
@@ -207,7 +210,7 @@ def testFimbulvetr():
         print("[selfTest] torch not installed, skipping fimbulvetr check (%s)" % e)
         return True
     import numpy as np
-    from src.model import FrostModel, ModelConfig, presetConfig
+    from src.model import Block, FrostModel, MoEFeedForward, ModelConfig, presetConfig
 
     base = presetConfig("fimbul-tiny").toDict()
     base["vocabSize"] = 128
@@ -290,8 +293,10 @@ def testFimbulvetr():
         h2 = rmsnorm(x, sd[s + "ffnNorm.weight"])
         f = s + "ffn."
         if l < cfg.leadingDenseBlocks:
-            act = (lambda g, u: g / (1 + np.exp(-g)) * u)(h2 @ sd[f + "gateProj.weight"].T,
-                                                          h2 @ sd[f + "upProj.weight"].T)
+            def swiglu(g, u):
+                return g / (1 + np.exp(-g)) * u
+
+            act = swiglu(h2 @ sd[f + "gateProj.weight"].T, h2 @ sd[f + "upProj.weight"].T)
             x = x + act @ sd[f + "downProj.weight"].T
         else:
             pr = np.exp((h2 @ sd[f + "router.weight"].T).astype(np.float64)
@@ -325,7 +330,8 @@ def testFimbulvetr():
     yt = torch.randint(0, cfg.vocabSize, (2, 8))
     _, loss = m2(xt, yt)
     loss.backward()
-    ok &= bool(torch.isfinite(loss)) and m2.blocks[-1].ffn.downW.grad is not None
+    ffn = cast(MoEFeedForward, cast(Block, m2.blocks[-1]).ffn)
+    ok &= bool(torch.isfinite(loss)) and ffn.downW.grad is not None
     print("[selfTest] fimbulvetr MLA+MoE (fp64 diff %.2e, params %.3fM): %s" % (
         diff, m.numParams() / 1e6, "PASS" if ok else "FAIL"))
     return bool(ok)

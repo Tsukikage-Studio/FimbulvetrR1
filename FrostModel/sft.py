@@ -149,7 +149,7 @@ def main():
     model = compileModel(model, device, not args.noCompile, "sft")
 
     decay, noDecay = [], []
-    for n, p in model.named_parameters():
+    for _, p in model.named_parameters():
         (decay if p.dim() >= 2 else noDecay).append(p)
     # fused=True runs the AdamW step as one CUDA kernel; on failure (older
     # torch / non-CUDA build) retry with the default implementation.
@@ -182,7 +182,7 @@ def main():
         model.eval()
         total = 0.0
         iters = 4
-        for k in range(iters):
+        for _ in range(iters):
             idxs = random.sample(range(len(valExs)), min(args.microBatch, len(valExs)))
             x, y = makeBatch(valExs, idxs, eotId)
             x = x.to(device)
@@ -206,7 +206,6 @@ def main():
     bestVal = 1e9
     t0 = time.time()
     order = list(range(len(trainExs)))
-    batchSize = args.microBatch * args.gradAccum
     random.shuffle(order)
     cursor = 0
     try:
@@ -216,7 +215,7 @@ def main():
                 g["lr"] = lr
             optimizer.zero_grad(set_to_none=True)
             lossSum = 0.0
-            for m in range(args.gradAccum):
+            for _ in range(args.gradAccum):
                 if cursor + args.microBatch > len(order):
                     random.shuffle(order)
                     cursor = 0

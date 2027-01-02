@@ -7,7 +7,6 @@ Downloads by default:
   - train.csv from AI-ModelScope/alpaca-gpt4-data-zh (for SFT)
 """
 import argparse
-import sys
 import time
 import urllib.request
 from pathlib import Path

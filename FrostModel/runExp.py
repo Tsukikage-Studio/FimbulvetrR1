@@ -103,7 +103,7 @@ def main():
         proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                 errors="replace", bufsize=1)
-        for line in proc.stdout:
+        for line in proc.stdout or ():
             sys.stdout.write(line)
             sys.stdout.flush()
             log.write(line)

@@ -8,6 +8,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import torch
@@ -15,7 +16,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from src.compileUtil import compileModel
 from src.data import BinDataset
-from src.model import FrostModel, ModelConfig, PRESETS, presetConfig
+from src.model import Block, FrostModel, ModelConfig, PRESETS, presetConfig
 
 
 def stateDict(model):
@@ -27,7 +28,7 @@ def stateDict(model):
 
 def captureRng():
     """Save CPU/CUDA/numpy RNG state so resume continues the exact sample order."""
-    state = {"torch": torch.get_rng_state(), "numpy": np.random.get_state()}
+    state: dict[str, object] = {"torch": torch.get_rng_state(), "numpy": np.random.get_state()}
     if torch.cuda.is_available():
         state["cuda"] = torch.cuda.get_rng_state_all()
     return state
@@ -64,7 +65,10 @@ def pickResumeCkpt(outDir, maxSteps):
         candidates.append((step, name, p))
     if not candidates:
         return None, -1, False
-    candidates.sort(key=lambda x: (x[0], x[1]))
+    def ckptSortKey(item):
+        return item[0], item[1]
+
+    candidates.sort(key=ckptSortKey)
     step, _, p = candidates[-1]
     return p, step, step >= maxSteps - 1
 
@@ -297,13 +301,13 @@ def main():
     model = FrostModel(cfg).to(device)
     nParams = model.numParams()
     for blk in model.blocks:
-        blk.gradCheckpoint = bool(args.gradCheckpoint)
+        cast(Block, blk).gradCheckpoint = bool(args.gradCheckpoint)
     print("[train] preset=%s model: layers=%d dim=%d ffn=%d vocab=%d qkNorm=%d params=%.2fM device=%s gradCheckpoint=%d" % (
         args.preset, cfg.nLayer, cfg.nEmbd, cfg.nFfn, cfg.vocabSize, 1 if cfg.qkNorm else 0,
         nParams / 1e6, device, 1 if args.gradCheckpoint else 0), flush=True)
 
     decay, noDecay = [], []
-    for n, p in model.named_parameters():
+    for _, p in model.named_parameters():
         (decay if p.dim() >= 2 else noDecay).append(p)
     optimizer = buildOptimizer(decay, noDecay, args.lr, args.wd, device, betas)
     if optimizer is None:
@@ -450,6 +454,12 @@ def main():
             benchElapsed = time.perf_counter() - benchT0
             tokS = [tokensPerStep / max(dt, 1e-9) for dt in stepTimes]
             maxMemMb = float(torch.cuda.max_memory_allocated() / (1024 * 1024)) if device.type == "cuda" else 0.0
+            stepTokPerSec = {
+                "median": round(statistics.median(tokS), 1),
+                "mean": round(sum(tokS) / len(tokS), 1),
+                "min": round(min(tokS), 1),
+                "max": round(max(tokS), 1),
+            }
             bench = {
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "preset": args.preset,
@@ -460,19 +470,14 @@ def main():
                 "gradAccum": args.gradAccum,
                 "steps": len(stepTimes),
                 "elapsedSec": round(benchElapsed, 3),
-                "stepTokPerSec": {
-                    "median": round(statistics.median(tokS), 1),
-                    "mean": round(sum(tokS) / len(tokS), 1),
-                    "min": round(min(tokS), 1),
-                    "max": round(max(tokS), 1),
-                },
+                "stepTokPerSec": stepTokPerSec,
                 "maxMemoryMb": round(maxMemMb, 1),
                 "overrides": appliedOverrides,
             }
             with open(outDir / "bench.json", "w", encoding="utf-8") as f:
                 json.dump(bench, f, ensure_ascii=False, indent=2)
             print("[bench] steps=%d median=%.0f tok/s mean=%.0f tok/s maxMem=%.0f MB elapsed=%.1fs" % (
-                len(stepTimes), bench["stepTokPerSec"]["median"], bench["stepTokPerSec"]["mean"],
+                len(stepTimes), stepTokPerSec["median"], stepTokPerSec["mean"],
                 maxMemMb, benchElapsed), flush=True)
             return
 

@@ -152,7 +152,7 @@ def main():
         if near is not None:
             near.add(sig)
 
-    def writeDoc(writer, ids, stats):
+    def writeDoc(writer, ids, stats):  # pyright: ignore[reportUnusedFunction]
         """Document-boundary handling: truncate to maxDocTokens, append eot."""
         if args.maxDocTokens > 0 and len(ids) > args.maxDocTokens:
             ids = ids[: args.maxDocTokens]
@@ -229,7 +229,7 @@ def main():
         flushGame()
         if passTokens > 0:
             # Replay the accepted pass-1 tokens for the remaining repeats.
-            for rep in range(1, args.gameRepeat):
+            for _ in range(1, args.gameRepeat):
                 trainW.writeRaw(gameCache, passTokens)
             stats["gameTokens"] = passTokens * args.gameRepeat
             print("[prep] game pass 1/%d: +%dM tokens (scanned=%d accepted=%d rej=%d dup=%d+%d)" % (

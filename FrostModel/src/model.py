@@ -10,6 +10,9 @@ Tensor layout is strictly aligned with the forward pass of the Fimbulvetr C++ en
 """
 import math
 from dataclasses import asdict, dataclass
+from typing import cast
+
+from typing_extensions import override
 
 import torch
 import torch.nn as nn
@@ -19,12 +22,12 @@ import torch.utils.checkpoint
 # SDPA gained the fused GQA path (enable_gqa kwarg) in torch 2.5; detect it
 # once at import time so attention can skip materializing repeated K/V copies.
 try:
-    _SDPA_ENABLE_GQA = tuple(
+    _sdpaEnableGqa = tuple(
         int(part) for part in torch.__version__.split("+")[0].split(".")[:2]
     ) >= (2, 5)
 except ValueError:
     # Unparseable dev/rc version string -> stay on the safe explicit path.
-    _SDPA_ENABLE_GQA = False
+    _sdpaEnableGqa = False
 
 
 @dataclass
@@ -130,6 +133,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
 
+    @override
     def forward(self, x):
         xf = x.float()
         y = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
@@ -182,6 +186,7 @@ class Attention(nn.Module):
             self.qNorm = nn.Parameter(torch.ones(hd))
             self.kNorm = nn.Parameter(torch.ones(hd))
 
+    @override
     def forward(self, x, cos, sin):
         b, t, _ = x.shape
         q = self.qProj(x).view(b, t, self.nHead, self.hd).transpose(1, 2)
@@ -193,7 +198,7 @@ class Attention(nn.Module):
         q = applyRope(q, cos, sin)
         k = applyRope(k, cos, sin)
         nRep = self.nHead // self.nHeadKv
-        if nRep > 1 and _SDPA_ENABLE_GQA:
+        if nRep > 1 and _sdpaEnableGqa:
             # Fused GQA (torch >= 2.5): SDPA broadcasts the KV heads
             # internally, so no explicit repeat_interleave copy of K/V is
             # allocated (saves memory traffic on every attention call).
@@ -252,6 +257,7 @@ class MlaAttention(nn.Module):
         self.kvB = nn.Linear(cfg.kvLoraRank, cfg.nHead * (qkNope + vhd), bias=False)
         self.oProj = nn.Linear(cfg.nHead * vhd, cfg.nEmbd, bias=False)
 
+    @override
     def forward(self, x, cos, sin):
         b, t, _ = x.shape
         if self.qLora > 0:
@@ -303,6 +309,7 @@ class FeedForward(nn.Module):
         self.upProj = nn.Linear(cfg.nEmbd, cfg.nFfn, bias=False)
         self.downProj = nn.Linear(cfg.nFfn, cfg.nEmbd, bias=False)
 
+    @override
     def forward(self, x):
         return self.downProj(F.silu(self.gateProj(x)) * self.upProj(x))
 
@@ -333,6 +340,7 @@ class MoEFeedForward(nn.Module):
             self.sharedUp = nn.Linear(d, ffnE, bias=False)
             self.sharedDown = nn.Linear(ffnE, d, bias=False)
 
+    @override
     def forward(self, x):
         b, t, d = x.shape
         # Expert matmuls run in the activation dtype (bf16 under autocast) so
@@ -360,6 +368,8 @@ class MoEFeedForward(nn.Module):
 
 
 class Block(nn.Module):
+    gradCheckpoint: bool
+
     def __init__(self, cfg: ModelConfig, index: int = 0):
         super().__init__()
         self.attnNorm = RMSNorm(cfg.nEmbd, cfg.rmsEps)
@@ -379,6 +389,7 @@ class Block(nn.Module):
         x = x + self.ffn(self.ffnNorm(x))
         return x
 
+    @override
     def forward(self, x, cos, sin):
         if self.gradCheckpoint and torch.is_grad_enabled():
             return torch.utils.checkpoint.checkpoint(
@@ -426,12 +437,13 @@ class FrostModel(nn.Module):
                 total += p.numel()
         return total
 
+    @override
     def forward(self, inputIds, targets=None):
-        b, t = inputIds.shape
+        _, t = inputIds.shape
         if t > self.cfg.ctxLen:
             raise ValueError("序列长度 %d 超过上下文 %d" % (t, self.cfg.ctxLen))
-        cos = self.ropeCos[:t].to(inputIds.device, torch.float32)[None, None, :, :]
-        sin = self.ropeSin[:t].to(inputIds.device, torch.float32)[None, None, :, :]
+        cos = cast(torch.Tensor, self.ropeCos)[:t].to(inputIds.device, torch.float32)[None, None, :, :]
+        sin = cast(torch.Tensor, self.ropeSin)[:t].to(inputIds.device, torch.float32)[None, None, :, :]
         x = self.tokEmbd(inputIds)
         for blk in self.blocks:
             x = blk(x, cos, sin)

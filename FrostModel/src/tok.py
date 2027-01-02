@@ -2,6 +2,10 @@
 """FrostMol tokenizer utilities: pretokenization regex aligned with the Fimbulvetr C++ Tokenizer + BPE training/export."""
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
 
 SPECIAL_TOKENS = ["<|endoftext|>", "<|im_start|>", "<|im_end|>"]
 
@@ -167,7 +171,7 @@ def mirrorPieces(text: str):
 
 
 def regexPieces(text: str):
-    """Independent implementation of the same pretokenization regex (by Unicode category, not relying on re's \p{L} support), used for cross-checking."""
+    r"""Independent implementation of the same pretokenization regex (by Unicode category, not relying on re's \p{L} support), used for cross-checking."""
     import unicodedata
 
     def isL(c):
@@ -274,7 +278,7 @@ def trainTokenizer(docs, outPath, vocabSize=32000, length=None):
     return tok
 
 
-def loadTokenizer(path):
+def loadTokenizer(path: str) -> "Tokenizer":
     from tokenizers import Tokenizer
 
     return Tokenizer.from_file(str(path))

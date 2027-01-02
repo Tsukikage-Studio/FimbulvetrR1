@@ -58,7 +58,7 @@ void initUtf8Args() {
         int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
         std::string s((size_t)(n > 0 ? n : 0), '\0');
         if (n > 1) {
-            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
             s.resize((size_t)(n - 1));
         }
         g_args.push_back(std::move(s));
@@ -88,7 +88,7 @@ std::string decodeIds(const FvContext* ctx, const std::vector<int>& ids, int ski
     const int r = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, nullptr, 0);
     if (r >= 0) return std::string();
     std::string out((size_t)(-r), '\0');
-    const int w = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, out.data(), -r);
+    const int w = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, &out[0], -r);
     if (w < 0) return std::string();
     out.resize((size_t)w);
     return out;
@@ -98,7 +98,7 @@ std::string rawTokenText(const FvContext* ctx, int id) {
     const int r = fvRawToken(ctx, id, nullptr, 0);
     if (r >= 0) return std::string();
     std::string out((size_t)(-r), '\0');
-    const int w = fvRawToken(ctx, id, out.data(), -r);
+    const int w = fvRawToken(ctx, id, &out[0], -r);
     if (w < 0) return std::string();
     out.resize((size_t)w);
     return out;
@@ -370,7 +370,7 @@ bool OfflineNgramTable::load(const std::string& path) {
     HANDLE fh = INVALID_HANDLE_VALUE;
     if (wlen > 0) {
         std::wstring wpath((size_t)wlen, L'\0');
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), wpath.data(), wlen);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), &wpath[0], wlen);
         fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     } else {

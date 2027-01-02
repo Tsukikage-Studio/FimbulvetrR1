@@ -59,7 +59,6 @@ def main():
             outPath = (ROOT / outPath).resolve()
     elif "experiments" in parts:
         idx = parts.index("experiments")
-        expDir = parts[idx + 1]
         outPath = Path(*parts[:idx + 2]) / "eval.json"
     else:
         outPath = ROOT / "experiments" / "baseline" / ("eval_%s.json" % ckptPath.stem)
@@ -73,14 +72,15 @@ def main():
     model.load_state_dict(ck["model"], strict=True)
     print("[eval] ckpt=%s params=%.2fM config=%s" % (args.ckpt, model.numParams() / 1e6, cfg.toDict()), flush=True)
 
-    result = {
+    suites: dict[str, dict[str, object]] = {}
+    result: dict[str, object] = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "id": expId,
         "ckpt": str(ckptPath),
         "config": cfg.toDict(),
         "seqLen": args.seqLen,
         "batchSize": args.batchSize,
-        "suites": {},
+        "suites": suites,
     }
     for suite, valArg in (("newVal", args.newVal), ("frozenVal", args.frozenVal)):
         valPath = resolvePath(valArg)
@@ -89,8 +89,8 @@ def main():
         t0 = time.time()
         nll, ppl, tokCount = em.evalPerplexity(model, str(valPath), args.seqLen, args.batchSize, device)
         dt = time.time() - t0
-        result["suites"][suite] = {"val": valArg, "nll": round(nll, 5), "ppl": round(ppl, 3),
-                                   "tokens": tokCount, "seconds": round(dt, 1)}
+        suites[suite] = {"val": valArg, "nll": round(nll, 5), "ppl": round(ppl, 3),
+                         "tokens": tokCount, "seconds": round(dt, 1)}
         print("[eval] %-9s nll=%.4f ppl=%.2f tokens=%d (%.0fs)" % (suite, nll, ppl, tokCount, dt), flush=True)
 
     if args.gen:
@@ -112,10 +112,10 @@ def main():
     with open(logPath, "a", encoding="utf-8") as f:
         f.write(json.dumps({
             "time": result["created"], "id": expId, "ckpt": args.ckpt,
-            "newValNll": result["suites"]["newVal"]["nll"],
-            "newValPpl": result["suites"]["newVal"]["ppl"],
-            "frozenValNll": result["suites"]["frozenVal"]["nll"],
-            "frozenValPpl": result["suites"]["frozenVal"]["ppl"],
+            "newValNll": suites["newVal"]["nll"],
+            "newValPpl": suites["newVal"]["ppl"],
+            "frozenValNll": suites["frozenVal"]["nll"],
+            "frozenValPpl": suites["frozenVal"]["ppl"],
             "gen": bool(args.gen),
         }, ensure_ascii=False) + "\n")
     print("[eval] wrote %s" % outPath, flush=True)

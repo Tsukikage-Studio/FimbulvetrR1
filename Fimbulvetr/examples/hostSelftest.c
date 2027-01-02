@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "fimbulvetr.h"
+#include "../src/fimbulvetr.h"
 
 #ifdef _WIN32
 #include <windows.h>

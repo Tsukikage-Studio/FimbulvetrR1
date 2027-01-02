@@ -155,7 +155,7 @@ def main():
     skippedSame = 0
     skippedLong = 0
     t0 = time.time()
-    for k, (source, q, ans, prompt, pids) in enumerate(cands):
+    for _, (source, q, ans, _, pids) in enumerate(cands):
         if len(pairs) >= args.numPairs:
             break
         outIds = sampleReply(model, pids, args.maxNew, args.temp, args.topK, args.topP, gen, device, stopIds)

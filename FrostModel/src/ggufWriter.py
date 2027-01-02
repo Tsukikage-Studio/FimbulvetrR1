@@ -6,8 +6,13 @@ Layout matches the Fimbulvetr src/gguf.cpp parser:
 """
 import struct
 from pathlib import Path
+from typing import Union  # pyright: ignore[reportDeprecated]  # venv is Python 3.9
 
 import numpy as np
+
+# Union form is required on Python 3.9 (PEP 604 `|` on GenericAlias is 3.10+).
+_FloatArray = Union[np.ndarray[tuple[int, ...], np.dtype[np.float32]],  # pyright: ignore[reportDeprecated]
+                    np.ndarray[tuple[int, ...], np.dtype[np.float64]]]
 
 GGML_F32 = 0
 GGML_F16 = 1
@@ -102,15 +107,15 @@ class GgufWriter:
         path.write_bytes(bytes(buf))
 
 
-def f16Bytes(arr: np.ndarray) -> bytes:
+def f16Bytes(arr: _FloatArray) -> bytes:
     return np.ascontiguousarray(arr.astype(np.float16)).tobytes()
 
 
-def f32Bytes(arr: np.ndarray) -> bytes:
+def f32Bytes(arr: _FloatArray) -> bytes:
     return np.ascontiguousarray(arr.astype(np.float32)).tobytes()
 
 
-def q8_0Bytes(arr: np.ndarray) -> bytes:
+def q8_0Bytes(arr: _FloatArray) -> bytes:
     """arr: [rows, cols] float; cols must be a multiple of 32. Block format = fp16 d + 32 int8."""
     a = np.ascontiguousarray(arr, dtype=np.float32)
     rows, cols = a.shape
@@ -128,7 +133,7 @@ def q8_0Bytes(arr: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def q4_0Bytes(arr: np.ndarray) -> bytes:
+def q4_0Bytes(arr: _FloatArray) -> bytes:
     """arr: [rows, cols] float; cols must be a multiple of 32.
     Block format = fp16 d + 16 bytes of packed nibbles (bit-exact with Fimbulvetr quant.h):
     byte j low 4 bits = element j, high 4 bits = element j+16;
@@ -150,7 +155,7 @@ def q4_0Bytes(arr: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def q4_kBytes(arr: np.ndarray) -> bytes:
+def q4_kBytes(arr: _FloatArray) -> bytes:
     """arr: [rows, cols] float; cols must be a multiple of 256.
     Q4_K super-block (ggml type 12, 144 bytes / 256 values), layout aligned with ggml-common.h
     block_q4_K and Fimbulvetr quant.h getScaleMinK4:
@@ -206,7 +211,7 @@ def q4_kBytes(arr: np.ndarray) -> bytes:
     return out.tobytes()
 
 
-def q6_kBytes(arr: np.ndarray) -> bytes:
+def q6_kBytes(arr: _FloatArray) -> bytes:
     """arr: [rows, cols] float; cols must be a multiple of 256.
     Q6_K super-block (ggml type 14, 210 bytes / 256 values), layout aligned with ggml block_q6_K
     and the dot-product/dequantize branches of Fimbulvetr quant.h (isomorphic to dequantize_row_q6_K):

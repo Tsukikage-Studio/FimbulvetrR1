@@ -105,14 +105,16 @@ def runLmEval(hfPath, tasks, batchSize, device):
     # lm-eval-harness with its HF backend; the directory must come from
     # exportHf.py. On a CPU-only box keep tasks narrow (single subject).
     try:
-        import lm_eval
+        from lm_eval.evaluator import simple_evaluate
     except ImportError:
         raise SystemExit("lm-eval 未安装: .venv/Scripts/pip.exe install lm-eval")
     modelArgs = "pretrained=%s,dtype=float32,trust_remote_code=True,attn_implementation=eager" % hfPath
-    results = lm_eval.simple_evaluate(
+    results = simple_evaluate(
         model="hf", model_args=modelArgs, tasks=tasks.split(","),
         batch_size=batchSize, device="cuda" if device.type == "cuda" else "cpu",
     )
+    if results is None:
+        raise SystemExit("lm-eval 未返回结果")
     print(json.dumps(results["results"], indent=2, ensure_ascii=False, default=str))
 
 

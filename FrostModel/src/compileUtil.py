@@ -9,12 +9,16 @@
 # Triton up front and catching runtime failures keeps every script usable
 # without --noCompile. The eager module stays reachable as _orig_mod so
 # stateDict() and named_parameters() behave like a plain or compiled module.
+from __future__ import annotations
+
 import importlib.util
+from typing import Callable, cast
 
 import torch
+from typing_extensions import override
 
 
-def tritonUsable():
+def tritonUsable() -> bool:
     if importlib.util.find_spec("triton") is None:
         return False
     try:
@@ -27,42 +31,53 @@ def tritonUsable():
 
 
 class _FallbackCompiled(torch.nn.Module):
-    def __init__(self, model, tag):
+    _orig_mod: torch.nn.Module
+    _tag: str
+    _compiled: Callable[..., object] | None
+    _failed: bool
+
+    def __init__(self, model: torch.nn.Module, tag: str) -> None:
+        # PyTorch's Module.__init__ has untyped *args/**kwargs stubs.
         super().__init__()
         self._orig_mod = model
         self._tag = tag
         self._compiled = None
         self._failed = False
 
-    def forward(self, *args, **kwargs):
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
         if self._failed:
-            return self._orig_mod(*args, **kwargs)
-        if self._compiled is None:
+            return cast(object, self._orig_mod(*args, **kwargs))
+        compiled = self._compiled
+        if compiled is None:
             try:
+                # PyTorch's torch.compile overloads are partially untyped.
                 compiled = torch.compile(self._orig_mod)
                 # Store outside Module._modules so the same parameters are not
                 # registered twice under _orig_mod and _compiled.
                 object.__setattr__(self, "_compiled", compiled)
             except Exception as e:
                 self._disable(e)
-                return self._orig_mod(*args, **kwargs)
+                return cast(object, self._orig_mod(*args, **kwargs))
         try:
-            return self._compiled(*args, **kwargs)
+            return compiled(*args, **kwargs)
         except Exception as e:
             self._disable(e)
-            return self._orig_mod(*args, **kwargs)
+            return cast(object, self._orig_mod(*args, **kwargs))
 
-    def _disable(self, exc):
+    def _disable(self, exc: BaseException) -> None:
         self._failed = True
         object.__setattr__(self, "_compiled", None)
         try:
-            torch._dynamo.reset()
+            torch._dynamo.reset()  # pyright: ignore[reportPrivateUsage]
         except Exception:
             pass
         print("[%s] torch.compile failed, falling back to eager: %s" % (self._tag, exc), flush=True)
 
 
-def compileModel(model, device, enabled, tag):
+def compileModel(
+    model: torch.nn.Module, device: torch.device, enabled: bool, tag: str
+) -> torch.nn.Module:
     """Wrap model with torch.compile when Triton is usable, else stay eager."""
     if not enabled or device.type != "cuda":
         return model
