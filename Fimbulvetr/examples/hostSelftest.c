@@ -336,6 +336,30 @@ int main(int argc, char** argv) {
             }
             failures += check(bMatch, "fvBatchStep == sequential fvForward (bit-level)");
 
+            /* P5 lazy allocation: releasing a session frees its KV storage and
+             * resets its bookkeeping; re-running the exact same sequence must
+             * reproduce the same tokens and logits bit-for-bit. */
+            if (bMatch) {
+                failures += check(fvReleaseSession(ctx, -1) != 0, "fvReleaseSession rejects negative");
+                failures += check(fvReleaseSession(ctx, nSess) != 0, "fvReleaseSession rejects out of range");
+                failures += check(fvReleaseSession(ctx, 1) == 0, "fvReleaseSession(1) succeeds");
+                failures += check(fvSessionPast(ctx, 1) == 0, "released session resets position");
+                fvSelectSession(ctx, 1);
+                fvSetPrefix(ctx, NULL, 0);
+                fvReset(ctx);
+                lp = fvPrefill(ctx, ids, plen[1], 0);
+                int rOk = lp && maxAbsDiff(l0 + voc, lp, vocab) < 1e-6f;
+                if (rOk) {
+                    const float* lg = fvForward(ctx, firstTok[1], past0[1]);
+                    for (int m = 0; m < mSteps && lg; m++) {
+                        if (argmax(lg, vocab) != genB[(size_t)1 * mSteps + (size_t)m]) { rOk = 0; break; }
+                        if (m + 1 < mSteps) lg = fvForward(ctx, genB[(size_t)1 * mSteps + (size_t)m], past0[1] + 1 + m);
+                    }
+                    rOk = rOk && lg && maxAbsDiff(lastB + voc, lg, vocab) <= 1e-6f;
+                }
+                failures += check(rOk, "released session re-runs bit-identical (lazy realloc)");
+            }
+
             free(idxA);
             free(tokA);
             free(posA);

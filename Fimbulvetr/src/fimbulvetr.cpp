@@ -415,6 +415,15 @@ int fvSessionCount(const FvContext* ctx) { return ctx ? ctx->model.sessionCount(
 
 int fvSessionPast(const FvContext* ctx, int idx) { return ctx ? ctx->model.sessionPast(idx) : -1; }
 
+int fvReleaseSession(FvContext* ctx, int idx) {
+    if (!ctx) return -1;
+    try {
+        return ctx->model.releaseSession(idx);
+    } catch (...) {
+        return -1;
+    }
+}
+
 int fvBatchStep(FvContext* ctx, const int* sessionIdx, const int* tokenIds, const int* startPos, int nB,
                 float* outLogits, int* outArgmax) {
     if (!ctx || nB <= 0 || !sessionIdx || !tokenIds || !startPos || !outLogits) return -1;

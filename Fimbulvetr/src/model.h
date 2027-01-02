@@ -199,7 +199,10 @@ public:
 
     // ---- P5 multi-session batch decode ----
     // Grow the session array to n (>= 1). Existing sessions keep their state;
-    // newly added ones start empty. Returns the session count.
+    // newly added ones start empty AND storage-free: their KV rows are
+    // allocated lazily on first cache write (see ensureLayerStorage), so a
+    // large pool only costs memory for sessions that actually run. Returns
+    // the session count.
     int allocSessions(int n);
     // Select the session the legacy single-session API acts on. -1 on a bad
     // index, 0 on success.
@@ -207,6 +210,11 @@ public:
     int sessionCount() const { return (int)states_.size(); }
     // Position counter of an arbitrary session (independent of active()).
     int sessionPast(int idx) const;
+    // Free one session's KV/GDN storage and reset its bookkeeping (position
+    // counter, locked prefix). The slot stays valid: the next forward
+    // reallocates the rows lazily. Memory of an idle pool therefore scales
+    // with ACTIVE sessions, not pool size. -1 on a bad index, 0 on success.
+    int releaseSession(int idx);
     // One batched decode step across sessions: token t is forwarded at
     // startPos[t] for sessionIdx[t] each. Embedding, per-layer projections,
     // dense FFN and lm_head stream their weights once for the whole batch
@@ -287,8 +295,14 @@ private:
     void loadFimbulvetr(int maxCtx);
     void readLayerWindows(const std::string& arch);
     // Allocate the per-layer KV/GDN arrays of one session (size by windows /
-    // storage mode); used by load() for session 0 and by allocSessions().
-    void allocLayerStateArray(std::vector<LayerState>& kv);
+    // storage mode). withStorage=false fills window/slots METADATA only and
+    // leaves the row vectors empty (P5 lazy allocation: cacheWriteRow /
+    // mixGdn allocate on first touch). load() uses true for session 0;
+    // allocSessions() uses false for pool sessions.
+    void allocLayerStateArray(std::vector<LayerState>& kv, bool withStorage = true);
+    // Lazy allocation helper: allocate this layer's row storage for the
+    // configured mode when it is still empty (no-op otherwise).
+    void ensureLayerStorage(LayerState& st);
     void allocScratch();
     void buildRopeTables();
     std::vector<float> loadFloats(const GgufTensor& t) const;
