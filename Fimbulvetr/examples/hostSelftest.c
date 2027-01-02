@@ -238,6 +238,121 @@ int main(int argc, char** argv) {
     int same = (n1 == n2) && (n1 <= 0 || memcmp(out1, out2, (size_t)n1 * sizeof(int)) == 0);
     failures += check(same, "fvReset + greedy replay is deterministic");
 
+    /* --- P5 multi-session batch decode ---
+     * Three sessions at different prompt lengths stepped together through
+     * fvBatchStep must match per-session sequential fvForward exactly (same
+     * kernels; attention reads each session's own cache). */
+    const int nSess = 3;
+    const int mSteps = 6;
+    int setRc = fvSetSessions(ctx, nSess);
+    failures += check(setRc == nSess, "fvSetSessions(3) allocates");
+    failures += check(setRc <= 0 || fvSessionCount(ctx) == nSess, "fvSessionCount matches");
+    failures += check(fvSelectSession(ctx, -1) != 0, "fvSelectSession rejects negative");
+    failures += check(fvSelectSession(ctx, nSess) != 0, "fvSelectSession rejects out of range");
+    failures += check(fvSessionPast(ctx, -1) == -1 && fvSessionPast(ctx, nSess) == -1,
+                      "fvSessionPast rejects bad index");
+    if (setRc == nSess && got > nSess) {
+        const size_t voc = (size_t)vocab;
+        int plen[8] = {0};
+        int* firstTok = (int*)calloc((size_t)nSess, sizeof(int));
+        int* past0 = (int*)calloc((size_t)nSess, sizeof(int));
+        float* l0 = (float*)malloc(voc * (size_t)nSess * sizeof(float));
+        int prepared = 1;
+        /* Per-session prompt prefixes of DIFFERENT lengths so the sessions sit
+         * at independent positions (and attention windows differ). */
+        for (int s = 0; s < nSess; s++) {
+            plen[s] = got - s;
+            if (fvSelectSession(ctx, s) != 0) { prepared = 0; break; }
+            fvSetPrefix(ctx, NULL, 0);
+            fvReset(ctx);
+            lp = fvPrefill(ctx, ids, plen[s], 0);
+            if (!lp) { prepared = 0; break; }
+            memcpy(l0 + voc * (size_t)s, lp, voc * sizeof(float));
+            firstTok[s] = argmax(lp, vocab);
+            past0[s] = fvSessionPast(ctx, s);
+        }
+        failures += check(prepared, "prefill 3 sessions independently");
+        if (prepared) {
+            failures += check(fvSessionPast(ctx, 0) != fvSessionPast(ctx, nSess - 1),
+                              "sessions hold independent positions");
+            failures += check(fvBatchStep(ctx, NULL, firstTok, past0, 1, l0, NULL) != 0,
+                              "fvBatchStep rejects NULL sessionIdx");
+            failures += check(fvSelectSession(ctx, 0) == 0, "fvSelectSession(0)");
+
+            int* idxA = (int*)malloc((size_t)nSess * sizeof(int));
+            int* tokA = (int*)malloc((size_t)nSess * sizeof(int));
+            int* posA = (int*)malloc((size_t)nSess * sizeof(int));
+            int* argA = (int*)calloc((size_t)nSess, sizeof(int));
+            int* genB = (int*)calloc((size_t)nSess * (size_t)mSteps, sizeof(int));
+            float* lastB = (float*)malloc(voc * (size_t)nSess * sizeof(float));
+            float* batchLogits = (float*)malloc(voc * (size_t)nSess * sizeof(float));
+            for (int s = 0; s < nSess; s++) {
+                idxA[s] = s;
+                tokA[s] = firstTok[s];
+                posA[s] = past0[s];
+            }
+            int bOk = 1;
+            for (int m = 0; m < mSteps && bOk; m++) {
+                if (fvBatchStep(ctx, idxA, tokA, posA, nSess, batchLogits, argA) != 0) {
+                    bOk = 0;
+                    break;
+                }
+                for (int s = 0; s < nSess; s++) {
+                    genB[(size_t)s * mSteps + (size_t)m] = argA[s];
+                    tokA[s] = argA[s];
+                    posA[s] += 1;
+                    memcpy(lastB + voc * (size_t)s, batchLogits + voc * (size_t)s, voc * sizeof(float));
+                }
+            }
+            failures += check(bOk, "fvBatchStep runs 6 steps x 3 sessions");
+
+            /* Sequential reference from the same starting states: prefill the
+             * same prompt per session, then greedy-forward the batched token
+             * sequence; every argmax and the final logits must match. */
+            int bMatch = bOk;
+            for (int s = 0; s < nSess && bMatch; s++) {
+                fvSelectSession(ctx, s);
+                fvSetPrefix(ctx, NULL, 0);
+                fvReset(ctx);
+                lp = fvPrefill(ctx, ids, plen[s], 0);
+                if (!lp || maxAbsDiff(l0 + voc * (size_t)s, lp, vocab) >= 1e-6f) {
+                    bMatch = 0;
+                    break;
+                }
+                const float* lg = fvForward(ctx, firstTok[s], past0[s]);
+                for (int m = 0; m < mSteps && lg; m++) {
+                    if (argmax(lg, vocab) != genB[(size_t)s * mSteps + (size_t)m]) {
+                        bMatch = 0;
+                        break;
+                    }
+                    /* The batched run's last logits stop at genB[mSteps-2]'s
+                     * step, so the last generated token is not re-consumed
+                     * here. */
+                    if (m + 1 < mSteps) {
+                        lg = fvForward(ctx, genB[(size_t)s * mSteps + (size_t)m], past0[s] + 1 + m);
+                    }
+                }
+                if (!lg || maxAbsDiff(lastB + voc * (size_t)s, lg, vocab) > 1e-6f) bMatch = 0;
+            }
+            failures += check(bMatch, "fvBatchStep == sequential fvForward (bit-level)");
+
+            free(idxA);
+            free(tokA);
+            free(posA);
+            free(argA);
+            free(genB);
+            free(lastB);
+            free(batchLogits);
+        }
+        free(firstTok);
+        free(past0);
+        free(l0);
+        failures += check(fvSetSessions(ctx, 1) == 1, "shrink back to one session");
+        fvSelectSession(ctx, 0);
+        fvSetPrefix(ctx, NULL, 0);
+        fvReset(ctx);
+    }
+
     /* --- expert load statistics (fimbulvetr MoE models only) --- */
     const int nExperts = fvExpertCount(ctx);
     if (nExperts > 1) {

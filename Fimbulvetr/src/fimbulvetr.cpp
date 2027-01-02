@@ -393,4 +393,47 @@ int fvPrefetchTokens(FvContext* ctx, const int* ids, int nIds) {
     }
 }
 
+int fvSetSessions(FvContext* ctx, int n) {
+    if (!ctx) return -1;
+    try {
+        return ctx->model.allocSessions(n);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvSelectSession(FvContext* ctx, int idx) {
+    if (!ctx) return -1;
+    try {
+        return ctx->model.selectSession(idx);
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvSessionCount(const FvContext* ctx) { return ctx ? ctx->model.sessionCount() : 0; }
+
+int fvSessionPast(const FvContext* ctx, int idx) { return ctx ? ctx->model.sessionPast(idx) : -1; }
+
+int fvBatchStep(FvContext* ctx, const int* sessionIdx, const int* tokenIds, const int* startPos, int nB,
+                float* outLogits, int* outArgmax) {
+    if (!ctx || nB <= 0 || !sessionIdx || !tokenIds || !startPos || !outLogits) return -1;
+    try {
+        std::vector<int> idx(sessionIdx, sessionIdx + nB);
+        std::vector<int> toks(tokenIds, tokenIds + nB);
+        std::vector<int> pos(startPos, startPos + nB);
+        std::vector<int> argmax;
+        ctx->model.forwardBatchSessions(idx.data(), toks.data(), pos.data(), nB, ctx->model.specLogitsStorage(),
+                                        &argmax);
+        const int V = ctx->model.vocabSize();
+        std::memcpy(outLogits, ctx->model.specLogitsStorage().data(), sizeof(float) * (size_t)nB * (size_t)V);
+        if (outArgmax) {
+            std::memcpy(outArgmax, argmax.data(), sizeof(int) * (size_t)nB);
+        }
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
 } // extern "C"
