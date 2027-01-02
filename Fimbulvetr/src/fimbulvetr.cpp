@@ -97,6 +97,7 @@ int fvSimdAvx2(const FvContext* ctx) {
 int fvArchitecture(const FvContext* ctx) { return ctx ? ctx->model.archCode() : -1; }
 
 int fvKvFp16(const FvContext* ctx) { return ctx ? (ctx->model.kvFp16() ? 1 : 0) : 0; }
+int fvKvQ4(const FvContext* ctx) { return ctx ? (ctx->model.kvQ4() ? 1 : 0) : 0; }
 
 int fvKvWindow(const FvContext* ctx) { return ctx ? ctx->model.kvWindow() : 0; }
 
@@ -104,6 +105,7 @@ int fvModelInfo(const FvContext* ctx, FvModelInfo* out) {
     if (!ctx || !out) return -1;
     const int cap = out->structSize;
     // v1 layout is structSize + 15 metadata fields; reject smaller buffers.
+    // (kvQ4 is a v1.1 append: skipped when the host buffer is too small.)
     if (cap < (int)(sizeof(int) * 16)) return -1;
     try {
         const ModelConfig& c = ctx->model.cfg();
@@ -128,6 +130,7 @@ int fvModelInfo(const FvContext* ctx, FvModelInfo* out) {
         put((int)offsetof(FvModelInfo, kvFp16), c.kvFp16 ? 1 : 0);
         put((int)offsetof(FvModelInfo, kvWindow), c.kvWindow);
         put((int)offsetof(FvModelInfo, weightsMapped), ctx->model.weightsMapped() ? 1 : 0);
+        put((int)offsetof(FvModelInfo, kvQ4), c.kvQ4 ? 1 : 0);
         return 0;
     } catch (...) {
         return -1;
@@ -322,9 +325,72 @@ int fvKernelSelfTest(int* outSimdAvx2, double* outMaxAbsDiff) {
     got = kernels::dotQ4_K(wk.data(), xk.data(), nk);
     maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
 
+    // Q6_K super-block: 256 values / 210 bytes (d=2^-8, random int8 sub-block
+    // scales, random low-nibble ql and 2-bit qh payloads). Scalar-only today;
+    // checks the dispatch table row against the scalar reference.
+    std::vector<uint8_t> w6((size_t)nk / 256 * 210);
+    for (int b = 0; b < nk / 256; b++) {
+        uint8_t* blk = w6.data() + (size_t)b * 210;
+        std::memcpy(blk, &dkHalf, 2);
+        for (int j = 0; j < 16; j++) blk[2 + j] = (uint8_t)(rng() & 0xFFu);
+        for (int j = 0; j < 128; j++) blk[18 + j] = (uint8_t)(rng() & 0xFFu);
+        for (int j = 0; j < 64; j++) blk[146 + j] = (uint8_t)(rng() & 0xFFu);
+    }
+    std::vector<float> x6((size_t)nk);
+    for (auto& v : x6) v = uf(rng);
+    ref = ggmlDotRowScalar(14, w6.data(), x6.data(), nk);
+    got = kernels::dotQ6_K(w6.data(), x6.data(), nk);
+    maxErr = std::fmax(maxErr, (double)fabsf(ref - got));
+
     if (outSimdAvx2) *outSimdAvx2 = kernels::avx2Enabled() ? 1 : 0;
     if (outMaxAbsDiff) *outMaxAbsDiff = maxErr;
     return maxErr < 2e-3 ? 0 : 1;
+}
+
+int fvSpecSnapshot(FvContext* ctx) {
+    if (!ctx) return -1;
+    try {
+        ctx->model.specSnapshotGdn();
+        return ctx->model.nPast();
+    } catch (...) {
+        return -1;
+    }
+}
+
+int fvSpecRollback(FvContext* ctx, int past) {
+    if (!ctx || past < 0) return -1;
+    try {
+        ctx->model.specRestoreGdn();
+        ctx->model.rewindTo(past);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+const float* fvSpecVerify(FvContext* ctx, const int* drafts, int nDrafts, int startPos, int* outArgmax) {
+    if (!ctx || !drafts || nDrafts <= 0) return nullptr;
+    try {
+        std::vector<int> tokens(drafts, drafts + nDrafts);
+        std::vector<int> argmax;
+        ctx->model.forwardBatch(tokens, startPos, ctx->model.specLogitsStorage(), &argmax);
+        if (outArgmax) {
+            std::memcpy(outArgmax, argmax.data(), sizeof(int) * (size_t)nDrafts);
+        }
+        return ctx->model.specLogitsStorage().data();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+int fvPrefetchTokens(FvContext* ctx, const int* ids, int nIds) {
+    if (!ctx || nIds < 0 || (nIds > 0 && !ids)) return -1;
+    try {
+        if (nIds > 0) ctx->model.prefetchEmbeddingRows(ids, nIds);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
 }
 
 } // extern "C"

@@ -1,20 +1,22 @@
 ﻿# -*- coding: utf-8 -*-
-"""数据管线 + 编码：清洗 / 质量过滤 / 去重 / 文档边界 → uint16 token bin。
+"""Data pipeline + encoding: cleaning / quality filtering / dedup / document boundaries -> uint16 token bins.
 
-文档级顺序：
-  1) cleanText：统一换行，去控制符 / 零宽符，strip
-  2) checkQuality：规则过滤（长度、乱码率、中文占比、无效符号率、重复行、
-     重复 n-gram）——阈值见 src/quality.py，CLI 可覆盖
-  3) 精确去重：blake2b-128 文档摘要集合（跨来源独立）
-  4) 近似去重：MinHash-LSH（5-byte shingle、32 维签名、8 bands × 4 rows，
-     签名相等比例 ≥ --nearThreshold 判重）
-  5) 文档边界：每篇独立编码（不跨文档 BPE 合并），超过 --maxDocTokens 截断，
-     末尾追加 <|endoftext|>；通用语料按摘要哈希确定性分给 val（文档级互斥，
-     修掉旧版 val 文档同时出现在 train 的泄漏）
+Document-level order:
+  1) cleanText: normalize newlines, strip control chars / zero-width chars, strip
+  2) checkQuality: rule-based filtering (length, mojibake ratio, Chinese ratio, invalid symbol ratio,
+     repeated lines, repeated n-grams) - thresholds in src/quality.py, overridable via CLI
+  3) exact dedup: blake2b-128 document digest set (independent per source)
+  4) near dedup: MinHash-LSH (5-byte shingles, 32-dim signatures, 8 bands x 4 rows,
+     marked duplicate when signature equality ratio >= --nearThreshold)
+  5) document boundaries: encode each document independently (no cross-document BPE merges),
+     truncate beyond --maxDocTokens, append <|endoftext|> at the end; general corpus is split
+     to val deterministically by digest hash (document-level exclusivity, fixing the leak in the
+     old version where val documents also appeared in train)
 
-输出：data/tokens/train.bin + val.bin + meta.json（meta 增加管线统计）。
-配比：游戏攻略 QA 先按 gameRepeat 轮写入（第一轮过滤/去重后缓存 token，
-后续轮直接重放，保留领域配比），再灌入中文通用语料直到目标 token 数。
+Output: data/tokens/train.bin + val.bin + meta.json (meta gains pipeline stats).
+Mixing: game-strategy QA is written first for gameRepeat rounds (tokens cached after the
+first filtering/dedup round and replayed in later rounds, preserving the domain mix), then
+Chinese general corpus is fed in until the target token count is reached.
 """
 import argparse
 import json
@@ -150,7 +152,7 @@ def main():
         if near is not None:
             near.add(sig)
 
-    def writeDoc(writer, ids, stats):
+    def writeDoc(writer, ids, stats):  # pyright: ignore[reportUnusedFunction]
         """Document-boundary handling: truncate to maxDocTokens, append eot."""
         if args.maxDocTokens > 0 and len(ids) > args.maxDocTokens:
             ids = ids[: args.maxDocTokens]
@@ -178,7 +180,7 @@ def main():
                 st.exactDup, st.nearDup), flush=True)
 
     # ------------------------------------------------------------------
-    # 1) 游戏攻略 QA：第一轮过滤/去重/编码，缓存 token 供后续轮重放
+    # 1) game-strategy QA: filter/dedup/encode in round one, cache tokens for replay in later rounds
     # ------------------------------------------------------------------
     if gamePaths and args.gameRepeat > 0:
         exactGame, nearGame = makeDedupers()
@@ -227,7 +229,7 @@ def main():
         flushGame()
         if passTokens > 0:
             # Replay the accepted pass-1 tokens for the remaining repeats.
-            for rep in range(1, args.gameRepeat):
+            for _ in range(1, args.gameRepeat):
                 trainW.writeRaw(gameCache, passTokens)
             stats["gameTokens"] = passTokens * args.gameRepeat
             print("[prep] game pass 1/%d: +%dM tokens (scanned=%d accepted=%d rej=%d dup=%d+%d)" % (
@@ -239,7 +241,7 @@ def main():
         stats["docs"] = statsGame.accepted * args.gameRepeat
 
     # ------------------------------------------------------------------
-    # 2) 中文通用语料：单遍过滤/去重/编码；摘要哈希划分 val/train
+    # 2) Chinese general corpus: single-pass filter/dedup/encode; val/train split by digest hash
     # ------------------------------------------------------------------
     exactG, nearG = makeDedupers()
     generalDocs = iterParquetDocs(parquetPaths)

@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""文档清洗与规则质量过滤（数据管线前置，prepareData.py 调用）。
+"""Document cleaning and rule-based quality filtering (pipeline front end, called by prepareData.py).
 
-管线顺序（单文档级）：
+Pipeline order (per document):
   cleanText(raw) -> (cleaned, badRatio)
-  checkQuality(cleaned, badRatio, cfg) -> 拒绝原因 or None
-  docDigest(cleaned) -> 128-bit 摘要（精确去重 / val 分派哈希）
+  checkQuality(cleaned, badRatio, cfg) -> rejection reason or None
+  docDigest(cleaned) -> 128-bit digest (exact dedup / val dispatch hash)
 
-所有阈值集中在 QualityConfig，命令行可覆盖；对应阈值 <= 0 表示关闭该规则。
+All thresholds live in QualityConfig and are overridable from the command line; a threshold <= 0 disables that rule.
 """
 import hashlib
 import re

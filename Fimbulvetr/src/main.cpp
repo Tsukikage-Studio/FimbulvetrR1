@@ -14,7 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -34,6 +36,11 @@
 #include <windows.h>
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -41,8 +48,8 @@ namespace {
 #ifdef _WIN32
 std::vector<std::string> g_args;
 
-// Windows 下 main(argc, argv) 的 argv 会被 CRT 按 ANSI 代码页(GBK)转换，
-// 中文入参必须从宽字符命令行自行转 UTF-8。
+// On Windows, argv in main(argc, argv) is converted by the CRT to the ANSI code page (GBK);
+// Chinese arguments must be re-obtained from the wide-char command line and converted to UTF-8.
 void initUtf8Args() {
     int argcW = 0;
     LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &argcW);
@@ -51,7 +58,7 @@ void initUtf8Args() {
         int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
         std::string s((size_t)(n > 0 ? n : 0), '\0');
         if (n > 1) {
-            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
+            WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], n, nullptr, nullptr);
             s.resize((size_t)(n - 1));
         }
         g_args.push_back(std::move(s));
@@ -81,7 +88,7 @@ std::string decodeIds(const FvContext* ctx, const std::vector<int>& ids, int ski
     const int r = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, nullptr, 0);
     if (r >= 0) return std::string();
     std::string out((size_t)(-r), '\0');
-    const int w = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, out.data(), -r);
+    const int w = fvDecode(ctx, ids.data(), (int)ids.size(), skipSpecial, &out[0], -r);
     if (w < 0) return std::string();
     out.resize((size_t)w);
     return out;
@@ -91,7 +98,7 @@ std::string rawTokenText(const FvContext* ctx, int id) {
     const int r = fvRawToken(ctx, id, nullptr, 0);
     if (r >= 0) return std::string();
     std::string out((size_t)(-r), '\0');
-    const int w = fvRawToken(ctx, id, out.data(), -r);
+    const int w = fvRawToken(ctx, id, &out[0], -r);
     if (w < 0) return std::string();
     out.resize((size_t)w);
     return out;
@@ -122,11 +129,14 @@ void usage() {
         "      --tokenize         只分词并打印 token 与往返校验\n"
         "      --ids <csv>        直接以逗号分隔的 token id 列表作为输入（跳过分词）\n"
         "      --dump-logits      打印最后一个输入位置的 logits（配合 --ids 做数值对拍）\n"
+        "      --speculative <N>  投机解码草稿数（P4，默认 0=关闭；仅贪心 --temp 0 生效）\n"
+        "      --ngram-table <f>  离线 n-gram 草稿表（配合 --speculative 使用）\n"
+        "      --build-ngram-table <corpus> <out>  用模型分词器从语料构建离线表\n"
         "      --selftest         对比 SIMD 与标量内核数值（无需模型）\n"
         "  -h, --help             显示本帮助\n");
 }
 
-// 采样：temp<=0 为贪心；否则温度 + top-k + top-p + 轮盘赌
+// Sampling: temp<=0 means greedy; otherwise temperature + top-k + top-p + roulette wheel
 int sampleToken(const float* logits, int n, float temp, int topK, float topP, std::mt19937_64& rng) {
     if (n <= 0 || !logits) return 0;
     if (temp <= 0.f) {
@@ -166,7 +176,7 @@ int sampleToken(const float* logits, int n, float temp, int topK, float topP, st
             }
         }
     }
-    // 截断后重新归一化再采样
+    // Re-normalize after truncation, then sample
     double keepSum = 0.0;
     for (int i = 0; i < cut; i++) keepSum += exp((double)(v[(size_t)i].first - maxV)) / sum;
     double r = std::uniform_real_distribution<double>(0.0, keepSum)(rng);
@@ -193,6 +203,406 @@ std::string escapeVisible(const std::string& s) {
         }
     }
     return out;
+}
+
+// ---- P4 speculative decoding (host side) ----
+
+// FNV-1a over the little-endian bytes of the token ids, salted with the
+// length so cross-length collisions cannot alias between table sections.
+uint64_t ngramHash(const std::vector<int>& v) {
+    uint64_t h = 1469598103934665603ull ^ (uint64_t)v.size() * 8ull;
+    for (int id : v) {
+        uint32_t u = (uint32_t)id;
+        for (int b = 0; b < 4; b++) {
+            h ^= (uint64_t)((u >> (8 * b)) & 0xFFu);
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+// OS paging hint (PLE-style): pages in [addr, addr+bytes) asynchronously.
+// Pure performance hint, never changes any value read through the mapping.
+void prefetchMem(const void* addr, size_t bytes) {
+#ifdef _WIN32
+    using PrefetchFn = BOOL(WINAPI *)(HANDLE, ULONG, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static PrefetchFn fn = []() -> PrefetchFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<PrefetchFn>(GetProcAddress(k32, "PrefetchVirtualMemory")) : nullptr;
+    }();
+    if (!fn || bytes == 0) return;
+    WIN32_MEMORY_RANGE_ENTRY entry{};
+    entry.VirtualAddress = const_cast<void*>(addr);
+    entry.NumberOfBytes = bytes;
+    fn(GetCurrentProcess(), 1, &entry, 0);
+#else
+    if (bytes == 0) return;
+    const size_t page = 4096;
+    const uintptr_t start = (uintptr_t)addr / page * page;
+    const uintptr_t end = ((uintptr_t)addr + bytes + page - 1) / page * page;
+    madvise((void*)start, end - start, MADV_WILLNEED);
+#endif
+}
+
+// Dynamic session n-gram drafter: a suffix -> recent-next-tokens table built
+// online from the prompt + generated tokens (llama.cpp "lookup" style, but
+// fully dynamic). Chains longest-match lookups to propose up to maxK drafts.
+struct NgramDrafter {
+    static constexpr int kMaxLen = 8;
+    static constexpr size_t kCandCap = 4; // recent next-tokens kept per suffix
+    std::vector<int> hist;
+    std::map<std::vector<int>, std::deque<int>> table;
+
+    void push(int tok) {
+        const int n = (int)hist.size();
+        for (int len = 2; len <= kMaxLen && len <= n; len++) {
+            std::vector<int> key(hist.end() - len, hist.end());
+            auto& dq = table[std::move(key)];
+            dq.push_back(tok);
+            while (dq.size() > kCandCap) dq.pop_front();
+        }
+        hist.push_back(tok);
+    }
+
+    const std::vector<int>& history() const { return hist; }
+
+    std::vector<int> draft(int maxK) const {
+        std::vector<int> out;
+        std::vector<int> suf(hist.end() - (int)std::min<size_t>(kMaxLen, hist.size()), hist.end());
+        while ((int)out.size() < maxK) {
+            bool found = false;
+            for (int len = (int)std::min<size_t>(kMaxLen, suf.size()); len >= 2; len--) {
+                auto it = table.find(std::vector<int>(suf.end() - len, suf.end()));
+                if (it == table.end() || it->second.empty()) continue;
+                const int next = it->second.back();
+                out.push_back(next);
+                suf.push_back(next);
+                if ((int)suf.size() > kMaxLen) suf.erase(suf.begin());
+                found = true;
+                break;
+            }
+            if (!found) break;
+        }
+        return out;
+    }
+};
+
+// Offline n-gram draft table: built once from a corpus (--build-ngram-table),
+// mmap'd read-only at load time, candidate blobs prefetched asynchronously on
+// hit (PLE-style). Binary layout (little-endian host):
+//   "FVNG" | u32 version=1 | u32 lenMin | u32 lenMax
+//   per length L in [lenMin..lenMax]:
+//     u64 entryCount | entryCount x {u64 hash; u32 blobOff; u16 nCand; u16 pad}
+//     (entries sorted by hash; blobOff is a token index into the section blob)
+//     blob: total candidate tokens (i32) concatenated
+struct OfflineNgramTable {
+#pragma pack(push, 1)
+    struct Entry {
+        uint64_t hash;
+        uint32_t blobOff;
+        uint16_t nCand;
+        uint16_t pad;
+    };
+#pragma pack(pop)
+    struct Section {
+        int len = 0;
+        uint64_t count = 0;
+        const Entry* entries = nullptr;
+        const int32_t* blob = nullptr;
+    };
+
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+    int lenMin = 0;
+    int lenMax = 0;
+    std::vector<Section> sections;
+#ifdef _WIN32
+    void* fileHandle = nullptr;
+    void* mapHandle = nullptr;
+#else
+    int fd = -1;
+#endif
+
+    bool loaded() const { return data != nullptr; }
+
+    bool load(const std::string& path);
+    void unload();
+
+    // Longest-first chain of table hits starting from the given token history.
+    std::vector<int> draft(const std::vector<int>& hist, int maxK) const {
+        std::vector<int> out;
+        if (sections.empty()) return out;
+        std::vector<int> suf(hist.end() - (int)std::min<size_t>((size_t)lenMax, hist.size()), hist.end());
+        while ((int)out.size() < maxK) {
+            bool found = false;
+            for (auto it = sections.rbegin(); it != sections.rend(); ++it) {
+                const int len = it->len;
+                if (len > (int)suf.size()) continue;
+                const uint64_t h = ngramHash(std::vector<int>(suf.end() - len, suf.end()));
+                // Binary search the sorted entry array.
+                uint64_t lo = 0, hi = it->count;
+                while (lo < hi) {
+                    const uint64_t mid = (lo + hi) / 2;
+                    if (it->entries[mid].hash < h) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo < it->count && it->entries[lo].hash == h && it->entries[lo].nCand > 0) {
+                    const Entry& e = it->entries[lo];
+                    prefetchMem(it->blob + e.blobOff, (size_t)e.nCand * sizeof(int32_t));
+                    const int next = it->blob[e.blobOff];
+                    out.push_back(next);
+                    suf.push_back(next);
+                    if ((int)suf.size() > lenMax) suf.erase(suf.begin());
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) break;
+        }
+        return out;
+    }
+};
+
+bool OfflineNgramTable::load(const std::string& path) {
+    unload();
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), nullptr, 0);
+    HANDLE fh = INVALID_HANDLE_VALUE;
+    if (wlen > 0) {
+        std::wstring wpath((size_t)wlen, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), (int)path.size(), &wpath[0], wlen);
+        fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    } else {
+        fh = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(fh, &li) || li.QuadPart <= 32) {
+        CloseHandle(fh);
+        return false;
+    }
+    HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) {
+        CloseHandle(fh);
+        return false;
+    }
+    void* view = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!view) {
+        CloseHandle(mh);
+        CloseHandle(fh);
+        return false;
+    }
+    fileHandle = fh;
+    mapHandle = mh;
+    data = static_cast<const uint8_t*>(view);
+    size = (size_t)li.QuadPart;
+#else
+    int f = ::open(path.c_str(), O_RDONLY);
+    if (f < 0) return false;
+    struct stat st{};
+    if (fstat(f, &st) != 0 || st.st_size <= 32) {
+        ::close(f);
+        return false;
+    }
+    void* view = ::mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+    if (view == MAP_FAILED) {
+        ::close(f);
+        return false;
+    }
+    fd = f;
+    data = static_cast<const uint8_t*>(view);
+    size = (size_t)st.st_size;
+#endif
+    // Parse header + sections; any inconsistency aborts the load.
+    auto rdU32 = [&](size_t off) -> uint32_t {
+        uint32_t v;
+        memcpy(&v, data + off, 4);
+        return v;
+    };
+    auto rdU64 = [&](size_t off) -> uint64_t {
+        uint64_t v;
+        memcpy(&v, data + off, 8);
+        return v;
+    };
+    if (size < 16 || memcmp(data, "FVNG", 4) != 0 || rdU32(4) != 1) {
+        unload();
+        return false;
+    }
+    lenMin = (int)rdU32(8);
+    lenMax = (int)rdU32(12);
+    if (lenMin < 2 || lenMax < lenMin || lenMax > 16) {
+        unload();
+        return false;
+    }
+    size_t off = 16;
+    for (int len = lenMin; len <= lenMax; len++) {
+        if (off + 8 > size) {
+            unload();
+            return false;
+        }
+        const uint64_t count = rdU64(off);
+        off += 8;
+        const size_t entriesBytes = (size_t)count * sizeof(Entry);
+        if (off + entriesBytes > size) {
+            unload();
+            return false;
+        }
+        const Entry* entries = reinterpret_cast<const Entry*>(data + off);
+        off += entriesBytes;
+        uint64_t blobTokens = 0;
+        for (uint64_t i = 0; i < count; i++) blobTokens += entries[i].nCand;
+        const size_t blobBytes = (size_t)blobTokens * sizeof(int32_t);
+        if (off + blobBytes > size) {
+            unload();
+            return false;
+        }
+        Section s;
+        s.len = len;
+        s.count = count;
+        s.entries = entries;
+        s.blob = reinterpret_cast<const int32_t*>(data + off);
+        sections.push_back(s);
+        off += blobBytes;
+    }
+    return true;
+}
+
+void OfflineNgramTable::unload() {
+    if (data) {
+#ifdef _WIN32
+        if (mapHandle) UnmapViewOfFile(mapHandle);
+        if (fileHandle && fileHandle != INVALID_HANDLE_VALUE) CloseHandle((HANDLE)fileHandle);
+        mapHandle = nullptr;
+        fileHandle = nullptr;
+#else
+        munmap(const_cast<uint8_t*>(data), size);
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+#endif
+        data = nullptr;
+        size = 0;
+    }
+    sections.clear();
+}
+
+// Build an offline n-gram draft table from a UTF-8 text corpus using the
+// loaded model's tokenizer: counts suffix(L in [2..8]) -> next-token over the
+// corpus lines, keeps the top 8 candidates per suffix and writes the sorted
+// binary layout documented above OfflineNgramTable.
+int buildNgramTable(const FvContext* ctx, const std::string& corpusPath, const std::string& outPath) {
+    constexpr int kLenMin = 2;
+    constexpr int kLenMax = 8;
+    constexpr int kMaxCand = 8;
+    FILE* f = fopen(corpusPath.c_str(), "rb");
+    if (!f) {
+        fprintf(stderr, "错误: 无法打开语料: %s\n", corpusPath.c_str());
+        return 1;
+    }
+    std::string corpus;
+    char buf[65536];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof buf, f)) > 0) corpus.append(buf, got);
+    fclose(f);
+    if (corpus.empty()) {
+        fprintf(stderr, "错误: 语料为空\n");
+        return 1;
+    }
+    // Count suffix -> next over per-line token sequences.
+    std::map<std::vector<int>, std::map<int, int>> counts;
+    size_t lineCount = 0, tokCount = 0;
+    size_t pos = 0;
+    while (pos <= corpus.size()) {
+        size_t nl = corpus.find('\n', pos);
+        if (nl == std::string::npos) nl = corpus.size();
+        std::string line = corpus.substr(pos, nl - pos);
+        pos = nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) {
+            if (pos > corpus.size()) break;
+            continue;
+        }
+        std::vector<int> ids = encodeText(ctx, line, 1);
+        if ((int)ids.size() < kLenMin + 1) {
+            if (pos > corpus.size()) break;
+            continue;
+        }
+        lineCount++;
+        tokCount += ids.size();
+        for (int i = kLenMin; i < (int)ids.size(); i++) {
+            for (int len = kLenMin; len <= kLenMax && len <= i; len++) {
+                std::vector<int> key(ids.begin() + (i - len), ids.begin() + i);
+                counts[std::move(key)][ids[(size_t)i]]++;
+            }
+        }
+        if (pos > corpus.size()) break;
+    }
+    if (counts.empty()) {
+        fprintf(stderr, "错误: 语料未产出任何 n-gram\n");
+        return 1;
+    }
+    FILE* out = fopen(outPath.c_str(), "wb");
+    if (!out) {
+        fprintf(stderr, "错误: 无法写出: %s\n", outPath.c_str());
+        return 1;
+    }
+    const uint32_t magic = 0x474E5646; // "FVNG" little-endian
+    uint32_t version = 1, lm = kLenMin, lx = kLenMax;
+    fwrite(&magic, 4, 1, out);
+    fwrite(&version, 4, 1, out);
+    fwrite(&lm, 4, 1, out);
+    fwrite(&lx, 4, 1, out);
+    uint64_t totalEntries = 0;
+    for (int len = kLenMin; len <= kLenMax; len++) {
+        // Gather this length's suffixes, sorted by hash for binary search.
+        struct Row {
+            uint64_t hash;
+            std::vector<int> key;
+            std::vector<int32_t> cands;
+        };
+        std::vector<Row> rows;
+        for (const auto& kv : counts) {
+            if ((int)kv.first.size() != len) continue;
+            Row r;
+            r.hash = ngramHash(kv.first);
+            r.key = kv.first;
+            std::vector<std::pair<int, int>> cands(kv.second.begin(), kv.second.end());
+            std::sort(cands.begin(), cands.end(), [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first; // deterministic tie-break
+            });
+            for (int i = 0; i < (int)cands.size() && i < kMaxCand; i++) r.cands.push_back(cands[(size_t)i].first);
+            rows.push_back(std::move(r));
+        }
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+            if (a.hash != b.hash) return a.hash < b.hash;
+            return a.key < b.key;
+        });
+        const uint64_t count = rows.size();
+        fwrite(&count, 8, 1, out);
+        uint64_t blobOff = 0;
+        for (const Row& r : rows) {
+            uint64_t h = r.hash;
+            uint32_t bo = (uint32_t)blobOff;
+            uint16_t n = (uint16_t)r.cands.size();
+            uint16_t pad = 0;
+            fwrite(&h, 8, 1, out);
+            fwrite(&bo, 4, 1, out);
+            fwrite(&n, 2, 1, out);
+            fwrite(&pad, 2, 1, out);
+            blobOff += r.cands.size();
+        }
+        for (const Row& r : rows) {
+            fwrite(r.cands.data(), 4, r.cands.size(), out);
+        }
+        totalEntries += count;
+        fprintf(stderr, "[ngram] len=%d entries=%llu\n", len, (unsigned long long)count);
+    }
+    fclose(out);
+    fprintf(stderr, "[ngram] %s: lines=%zu tokens=%zu entries=%llu -> %s\n", corpusPath.c_str(), lineCount,
+            tokCount, (unsigned long long)totalEntries, outPath.c_str());
+    return 0;
 }
 
 } // namespace
@@ -225,6 +635,10 @@ int main(int argc, char** argv) {
     bool systemOverrideSet = false;
     bool chatMode = false;
     std::string chatName = "霜月";
+    int specK = 0; // P4 speculative draft count (0 = off)
+    std::string ngramTablePath;
+    bool buildNgramMode = false;
+    std::string ngramCorpus, ngramOut;
 
     for (int i = 1; i < (int)args.size(); i++) {
         std::string a = args[(size_t)i];
@@ -251,12 +665,19 @@ int main(int argc, char** argv) {
         else if (a == "--tokenize") tokenizeMode = true;
         else if (a == "--ids") { idsCsv = need("--ids"); idsMode = true; }
         else if (a == "--dump-logits") dumpLogits = true;
+        else if (a == "--speculative") specK = atoi(need("--speculative").c_str());
+        else if (a == "--ngram-table") ngramTablePath = need("--ngram-table");
+        else if (a == "--build-ngram-table") {
+            ngramCorpus = need("--build-ngram-table <corpus>");
+            ngramOut = need("--build-ngram-table <out>");
+            buildNgramMode = true;
+        }
         else if (a == "--selftest") selfTestMode = true;
         else if (a == "-h" || a == "--help") {
             usage();
             return 0;
         } else if (!a.empty() && a[0] != '-') {
-            prompt = a; // 位置参数当 prompt
+            prompt = a; // positional argument is the prompt
         } else {
             fprintf(stderr, "未知参数: %s\n", a.c_str());
             usage();
@@ -272,7 +693,7 @@ int main(int argc, char** argv) {
                pass ? "PASS" : "FAIL");
         return pass ? 0 : 1;
     }
-    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode)) {
+    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode && !buildNgramMode)) {
         usage();
         return 1;
     }
@@ -296,13 +717,17 @@ int main(int argc, char** argv) {
         const int vocabSize = info.vocabSize;
         const int nCtx = info.contextLength;
         fprintf(stderr,
-                "[load] %.2fs threads=%d simd=%s via=%s arch=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nHeadDim=%d nFfn=%d expert=%d/%d ctx=%d tied=%d kvFp16=%d kvWin=%d\n",
+                "[load] %.2fs threads=%d simd=%s via=%s arch=%s vocab=%d nLayer=%d nEmbd=%d nHead=%d/%d nHeadDim=%d nFfn=%d expert=%d/%d ctx=%d tied=%d kvFp16=%d kvQ4=%d kvWin=%d\n",
                 std::chrono::duration<double>(t1 - t0).count(), fvThreadCount(ctx.get()),
                 fvSimdAvx2(ctx.get()) ? "avx2" : "scalar", info.weightsMapped ? "mmap" : "read",
                 info.arch == 0 ? "frostmol" : "fimbulvetr", vocabSize, info.layerCount, info.embeddingLength,
                 info.headCount, info.headCountKv, info.headDim, info.feedForwardLength,
                 info.expertUsedCount, info.expertCount, nCtx, info.tieWordEmbeddings, info.kvFp16,
-                info.kvWindow);
+                info.kvQ4, info.kvWindow);
+
+        if (buildNgramMode) {
+            return buildNgramTable(ctx.get(), ngramCorpus, ngramOut);
+        }
 
         if (idsMode) {
             std::vector<int> ids;
@@ -426,7 +851,7 @@ int main(int argc, char** argv) {
                     for (size_t k = b; k < hist.size(); k++) t += spanLen(k);
                     return t + userSpan.size();
                 };
-                // 超出上下文时从最早的轮次开始丢弃
+                // Drop from the earliest turns when the context overflows
                 size_t base = 0;
                 while (base < hist.size() && (int)totalLen(base) + maxTokens > nCtx) base++;
                 if ((int)totalLen(base) + maxTokens > nCtx) {
@@ -524,7 +949,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        // 组装输入：默认 ChatML 模板（与自研模型 SFT 一致）
+        // Assemble input: default ChatML template (consistent with our model SFT)
         std::string full = prompt;
         if (!rawMode && imStartId >= 0 && imEndId >= 0) {
             full.clear();
@@ -559,8 +984,185 @@ int main(int argc, char** argv) {
         std::mt19937_64 rng(seed);
         const int stopEnd = (!rawMode) ? imEndId : -1;
         int gen = 0;
+        if (specK > 0 && temp > 0.f) {
+            fprintf(stderr, "[spec] --speculative 需要贪心解码（--temp 0），已禁用投机\n");
+            specK = 0;
+        }
+        if (specK > 0) {
+            // P4 speculative decoding: dynamic session n-gram drafter (+ an
+            // optional offline table), batched greedy verification through
+            // fvSpecVerify and prefix rollback through fvSpecRollback. Output
+            // is byte-identical to plain greedy decoding.
+            NgramDrafter drafter;
+            for (int id : ids) drafter.push(id);
+            OfflineNgramTable offline;
+            if (!ngramTablePath.empty() && !offline.load(ngramTablePath)) {
+                fprintf(stderr, "错误: 无法加载 n-gram 表: %s\n", ngramTablePath.c_str());
+                return 1;
+            }
+            auto greedyArgmax = [&](const float* lg) {
+                int best = 0;
+                float bv = lg[0];
+                for (int i = 1; i < vocabSize; i++) {
+                    if (lg[i] > bv) {
+                        bv = lg[i];
+                        best = i;
+                    }
+                }
+                return best;
+            };
+            long long specCycles = 0, specDrafted = 0, specAccepted = 0;
+            while (gen < maxTokens && pos < nCtx) {
+                const int greedy0 = greedyArgmax(logits);
+                std::vector<int> drafts = drafter.draft(specK);
+                if ((int)drafts.size() < specK && offline.loaded()) {
+                    std::vector<int> seedHist = drafter.history();
+                    seedHist.insert(seedHist.end(), drafts.begin(), drafts.end());
+                    std::vector<int> extra = offline.draft(seedHist, specK - (int)drafts.size());
+                    drafts.insert(drafts.end(), extra.begin(), extra.end());
+                }
+                // Pre-check: if the first draft already misses the greedy
+                // argmax, a verify cycle would be wasted work.
+                if (!drafts.empty() && drafts[0] != greedy0) drafts.clear();
+                if (drafts.empty()) {
+                    int nextId = greedy0;
+                    if (std::getenv("FIMBULVETR_SPEC_TRACE"))
+                        fprintf(stderr, "[trace] tok pos=%d id=%d (plain)\n", pos, nextId);
+                    if (nextId == stopEnd || nextId == eotId) break;
+                    if (fvIsSpecialId(ctx.get(), nextId) != 1) {
+                        std::string piece = decodeIds(ctx.get(), std::vector<int>{nextId}, 1);
+                        fwrite(piece.data(), 1, piece.size(), stdout);
+                        fflush(stdout);
+                    }
+                    gen++;
+                    logits = fvForward(ctx.get(), nextId, pos);
+                    if (!logits) {
+                        fprintf(stderr, "错误: forward 失败（pos %d）\n", pos);
+                        return 1;
+                    }
+                    pos++;
+                    drafter.push(nextId);
+                    continue;
+                }
+                // Batched verify of the whole draft batch (PLE-style prefetch
+                // of the draft tokens' embedding rows first; pure hint).
+                (void)fvPrefetchTokens(ctx.get(), drafts.data(), (int)drafts.size());
+                (void)fvSpecSnapshot(ctx.get());
+                std::vector<int> argm(drafts.size(), 0);
+                const float* lgLast = fvSpecVerify(ctx.get(), drafts.data(), (int)drafts.size(), pos, argm.data());
+                if (!lgLast) {
+                    fprintf(stderr, "错误: fvSpecVerify 失败（pos %d）\n", pos);
+                    return 1;
+                }
+                specCycles++;
+                specDrafted += (long long)drafts.size();
+                // Greedy acceptance: drafts[i] survives iff it equals the
+                // greedy prediction for its position (greedy0 for i == 0,
+                // argm[i-1] afterwards).
+                int a = 0;
+                int pred = greedy0;
+                while (a < (int)drafts.size() && drafts[(size_t)a] == pred) {
+                    pred = argm[(size_t)a];
+                    a++;
+                }
+                if (std::getenv("FIMBULVETR_SPEC_DEBUG")) {
+                    // Cross-check the batched verify argmax against sequential
+                    // forwards of the same drafts (state restored afterwards).
+                    fvSpecRollback(ctx.get(), pos);
+                    int p2 = pos;
+                    bool bad = false;
+                    for (int i = 0; i < (int)drafts.size(); i++) {
+                        const float* lg = fvForward(ctx.get(), drafts[(size_t)i], p2);
+                        int am = 0;
+                        float bv = lg[0];
+                        for (int v = 1; v < vocabSize; v++) {
+                            if (lg[v] > bv) {
+                                bv = lg[v];
+                                am = v;
+                            }
+                        }
+                        if (am != argm[(size_t)i]) {
+                            fprintf(stderr, "[specdbg] pos+%d batch argm=%d seq argm=%d\n", i, argm[(size_t)i], am);
+                            bad = true;
+                            break;
+                        }
+                        p2++;
+                    }
+                    if (!bad) {
+                        // Sequential-row state probe: forward the bonus token on
+                        // top of sequentially-written KV rows; compare with the
+                        // next cycle's greedy0 (which reads batch-written rows).
+                        const int predTok = argm.back();
+                        const float* lg2 = fvForward(ctx.get(), predTok, p2);
+                        int am2 = 0;
+                        float bv2 = lg2[0];
+                        for (int v = 1; v < vocabSize; v++) {
+                            if (lg2[v] > bv2) {
+                                bv2 = lg2[v];
+                                am2 = v;
+                            }
+                        }
+                        fprintf(stderr, "[specdbg] seqNext pos=%d pred=%d argmax=%d\n", p2, predTok, am2);
+                    }
+                    fvSpecRollback(ctx.get(), pos);
+                    if (bad) return 3;
+                }
+                specAccepted += a;
+                if (std::getenv("FIMBULVETR_SPEC_TRACE")) {
+                    fprintf(stderr, "[trace] cycle pos=%d a=%d pred=%d drafts:", pos, a, pred);
+                    for (int d : drafts) fprintf(stderr, " %d", d);
+                    fprintf(stderr, "\n");
+                }
+                bool stopNow = false;
+                for (int i = 0; i < a && gen < maxTokens; i++) {
+                    const int t = drafts[(size_t)i];
+                    if (t == stopEnd || t == eotId) {
+                        stopNow = true;
+                        break;
+                    }
+                    if (fvIsSpecialId(ctx.get(), t) != 1) {
+                        std::string piece = decodeIds(ctx.get(), std::vector<int>{t}, 1);
+                        fwrite(piece.data(), 1, piece.size(), stdout);
+                    }
+                    gen++;
+                    drafter.push(t);
+                }
+                if (stopNow) break;
+                if (gen >= maxTokens) break;
+                if (pred == stopEnd || pred == eotId) break; // resolved token is a stop
+                if (a < (int)drafts.size()) {
+                    // Rejection: rewind the cache and GDN state to the accepted
+                    // prefix, then re-forward from the resolved token.
+                    fvSpecRollback(ctx.get(), pos + a);
+                }
+                if (fvIsSpecialId(ctx.get(), pred) != 1) {
+                    std::string piece = decodeIds(ctx.get(), std::vector<int>{pred}, 1);
+                    fwrite(piece.data(), 1, piece.size(), stdout);
+                }
+                gen++;
+                logits = fvForward(ctx.get(), pred, pos + a);
+                if (!logits) {
+                    fprintf(stderr, "错误: forward 失败（pos %d）\n", pos + a);
+                    return 1;
+                }
+                pos += a + 1;
+                drafter.push(pred);
+            }
+            printf("\n");
+            auto tg1 = std::chrono::steady_clock::now();
+            double preSec = std::chrono::duration<double>(tgPre - tg0).count();
+            double decSec = std::chrono::duration<double>(tg1 - tgPre).count();
+            double sec = std::chrono::duration<double>(tg1 - tg0).count();
+            fprintf(stderr,
+                    "[gen] prompt=%zu prefill=%.2fs gen=%d decode=%.2fs %.2f tok/s total=%.2fs\n"
+                    "[spec] cycles=%lld drafted=%lld accepted=%lld (%.1f%%)\n",
+                    ids.size(), preSec, gen, decSec, decSec > 0 ? (double)gen / decSec : 0.0, sec, specCycles,
+                    specDrafted, specAccepted, specDrafted > 0 ? 100.0 * (double)specAccepted / (double)specDrafted : 0.0);
+            return 0;
+        }
         for (int n = 0; n < maxTokens && pos < nCtx; n++) {
             int nextId = sampleToken(logits, vocabSize, temp, topK, topP, rng);
+            if (std::getenv("FIMBULVETR_SPEC_TRACE")) fprintf(stderr, "[trace] tok pos=%d id=%d\n", pos, nextId);
             if (nextId == stopEnd || nextId == eotId) break;
             if (fvIsSpecialId(ctx.get(), nextId) != 1) {
                 std::string piece = decodeIds(ctx.get(), std::vector<int>{nextId}, 1);

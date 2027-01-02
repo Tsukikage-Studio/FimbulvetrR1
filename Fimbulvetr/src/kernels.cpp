@@ -115,6 +115,11 @@ float dotQ4_K(const uint8_t* row, const float* x, int n) {
     return ggmlDotRowScalar(12, row, x, n);
 }
 
+// Q6_K: no SIMD kernel yet, always scalar (nullptr in the dispatch table's avx2 column falls back automatically)
+float dotQ6_K(const uint8_t* row, const float* x, int n) {
+    return ggmlDotRowScalar(14, row, x, n);
+}
+
 float vecDotF32(const float* a, const float* b, int n) {
 #if FIMBULVETR_X86
     if (avx2Enabled()) return vecDotF32Avx2(a, b, n);
@@ -134,17 +139,54 @@ void vecScaleAdd(float* y, const float* x, float w, int n) {
     for (int i = 0; i < n; i++) y[i] += w * x[i];
 }
 
+// ---- KernelDispatch table (P0 §3.3) ----
+// One row per supported GGML type: scalar and AVX2 entry points side by side;
+// a nullptr avx2 column means the type has no SIMD kernel yet (falls back to
+// scalar). Scalar wrappers forward to the block implementations in quant.h;
+// AVX2 columns reuse the public entry points above so --selftest keeps its
+// per-kernel A/B coverage.
+namespace {
+
+float dotF32Scalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(0, row, x, n); }
+float dotF16Scalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(1, row, x, n); }
+float dotQ4_0Scalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(2, row, x, n); }
+float dotQ8_0Scalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(8, row, x, n); }
+float dotQ4_KScalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(12, row, x, n); }
+float dotQ6_KScalar(const uint8_t* row, const float* x, int n) { return ggmlDotRowScalar(14, row, x, n); }
+
+struct DotKernelEntry {
+    uint32_t type;
+    DotRowFn scalar;
+    DotRowFn avx2;
+};
+
+const DotKernelEntry kDotTable[] = {
+    {0, dotF32Scalar, dotF32Avx2},
+    {1, dotF16Scalar, dotF16Avx2},
+    {2, dotQ4_0Scalar, dotQ4_0Avx2},
+    {8, dotQ8_0Scalar, dotQ8_0Avx2},
+    {12, dotQ4_KScalar, dotQ4_KAvx2},
+    {14, dotQ6_KScalar, nullptr}, // Q6_K: scalar only for now
+};
+
+} // namespace
+
+DotRowFn dotKernelFor(uint32_t type) {
+    for (const DotKernelEntry& e : kDotTable) {
+        if (e.type == type) {
+#if FIMBULVETR_X86
+            if (avx2Enabled() && e.avx2) return e.avx2;
+#endif
+            return e.scalar;
+        }
+    }
+    throw std::runtime_error("ggmlDotRow 不支持的类型: " + std::to_string(type));
+}
+
 } // namespace kernels
 
-// Unified dispatch entry called by the model layer (declared in quant.h).
+// Unified dispatch entry (declared in quant.h): the single dot entry the
+// model layer uses; fully table-driven.
 float ggmlDotRow(uint32_t type, const uint8_t* row, const float* x, int n) {
-    switch (type) {
-        case 0: return kernels::dotF32(row, x, n);
-        case 1: return kernels::dotF16(row, x, n);
-        case 2: return kernels::dotQ4_0(row, x, n);
-        case 8: return kernels::dotQ8_0(row, x, n);
-        case 12: return kernels::dotQ4_K(row, x, n);
-        default:
-            throw std::runtime_error("ggmlDotRow 不支持的类型: " + std::to_string(type));
-    }
+    return kernels::dotKernelFor(type)(row, x, n);
 }

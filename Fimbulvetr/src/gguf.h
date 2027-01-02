@@ -1,7 +1,9 @@
 ﻿#pragma once
-// GGUF v3 解析：权重区优先 mmap 只读映射（不拷贝整文件，页按需调入并由 OS
-// 页缓存共享，加载耗时与峰值 RSS 不随模型大小线性增长），映射失败或
-// FIMBULVETR_NO_MMAP=1 时回退为整文件读入；解析元数据 KV 与张量信息表（只读）
+// GGUF v3 parsing: the weight region prefers mmap read-only mapping (no full-file
+// copy; pages are paged in on demand and shared with the OS page cache, so load
+// time and peak RSS do not grow linearly with model size). Falls back to reading
+// the whole file when mapping fails or FIMBULVETR_NO_MMAP=1; parses metadata KV
+// and tensor info tables (read-only)
 
 #include <cstddef>
 #include <cstdint>
@@ -13,14 +15,14 @@ struct GgufTensor {
     std::string name;
     uint32_t type = 0;
     uint32_t nDims = 0;
-    uint64_t dims[4] = {0, 0, 0, 0}; // ne0..ne3（ne0 为行内连续维）
-    uint64_t offset = 0;             // 相对 data 区起点
+    uint64_t dims[4] = {0, 0, 0, 0}; // ne0..ne3 (ne0 is the contiguous dim within a row)
+    uint64_t offset = 0;             // offset from the start of the data region
     uint64_t nElements = 0;
     uint64_t nBytes = 0;
 };
 
 struct GgufValue {
-    uint32_t type = 0; // 0..12，见 gguf.cpp
+    uint32_t type = 0; // 0..12, see gguf.cpp
     uint64_t u = 0;
     int64_t i = 0;
     double f = 0;
@@ -61,6 +63,17 @@ public:
     // Exposed so the CLI can log which load path was taken and A/B checks can
     // prove the fallback actually ran when FIMBULVETR_NO_MMAP=1.
     bool isMapped() const { return mapped_; }
+
+    // P4: asynchronous hint that [offset, offset+bytes) of the mapped file
+    // will be read soon (PLE-style prefetch). Pure performance hint - never
+    // changes any value read through data_. No-op when not mapped or on
+    // failure; silently clamps to the file size.
+    void prefetchRange(size_t offset, size_t bytes) const;
+
+    // Prefetch a byte range inside one tensor's payload (see prefetchRange).
+    void prefetchTensor(const GgufTensor& t, size_t byteOffsetInTensor, size_t bytes) const {
+        prefetchRange(dataOffset_ + t.offset + byteOffsetInTensor, bytes);
+    }
 
 private:
     const uint8_t* data_ = nullptr; // mapped view or owned_ buffer

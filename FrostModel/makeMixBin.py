@@ -15,8 +15,6 @@ import json
 import shutil
 from pathlib import Path
 
-import numpy as np
-
 CHUNK_BYTES = 64 * 1024 * 1024
 
 

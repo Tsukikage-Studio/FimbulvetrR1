@@ -59,12 +59,24 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
     // so hosts can flip them without a new ABI entry point; "0" keeps defaults.
     const char* kv16 = std::getenv("FIMBULVETR_KV_FP16");
     cfg_.kvFp16 = kv16 && *kv16 && std::strcmp(kv16, "0") != 0;
+    const char* kv8 = std::getenv("FIMBULVETR_KV_FP8");
+    cfg_.kvFp8 = kv8 && *kv8 && std::strcmp(kv8, "0") != 0;
+    const char* kvQ4Env = std::getenv("FIMBULVETR_KV_Q4");
+    cfg_.kvQ4 = kvQ4Env && *kvQ4Env && std::strcmp(kvQ4Env, "0") != 0;
+    if ((int)cfg_.kvFp8 + (int)cfg_.kvFp16 + (int)cfg_.kvQ4 > 1) {
+        throw std::runtime_error("FIMBULVETR_KV_FP8 / FIMBULVETR_KV_FP16 / FIMBULVETR_KV_Q4 互斥，请只设置一个");
+    }
     int window = 0;
     if (const char* w = std::getenv("FIMBULVETR_KV_WINDOW")) {
         window = std::atoi(w);
         if (window < 0) window = 0;
     }
     cfg_.kvWindow = window;
+    // P2 L1 expert cache capacity (number of resident dequantized experts).
+    // 0 = off (default): the mmap page cache alone serves hot expert bytes.
+    if (const char* ec = std::getenv("FIMBULVETR_EXPERT_CACHE")) {
+        expertCacheCap_ = (size_t)std::max(std::atoi(ec), 0);
+    }
 
     tok_.init(gf_);
 
@@ -74,7 +86,7 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
         loadFimbulvetr(maxCtx);
     }
 
-    allocKvCache();
+    allocLayerStates();
     allocScratch();
     buildRopeTables();
     expertLoads_.assign((size_t)cfg_.nLayer * (size_t)cfg_.nExpert, 0);
@@ -133,15 +145,36 @@ void FrostMolModel::loadFrostMol(int maxCtx) {
     for (int l = 0; l < cfg_.nLayer; l++) {
         const std::string p = "blk." + std::to_string(l) + ".";
         Layer& lw = layers_[(size_t)l];
+        lw.ffn = FfnKind::Dense;
+        lw.ffnFn = &FrostMolModel::ffnDense;
         lw.attnNorm = loadFloats(gf_.tensor(p + "attn_norm.weight"));
         lw.ffnNorm = loadFloats(gf_.tensor(p + "ffn_norm.weight"));
-        lw.qW = &gf_.tensor(p + "attn_q.weight");
-        lw.kW = &gf_.tensor(p + "attn_k.weight");
-        lw.vW = &gf_.tensor(p + "attn_v.weight");
-        lw.oW = &gf_.tensor(p + "attn_output.weight");
         lw.gateW = &gf_.tensor(p + "ffn_gate.weight");
         lw.upW = &gf_.tensor(p + "ffn_up.weight");
         lw.downW = &gf_.tensor(p + "ffn_down.weight");
+        // Per-layer mixer selection (P3): "{arch}.attention.layer_{l}.gdn=1"
+        // switches layer l to the Gated DeltaNet linear-attention mixer. GDN
+        // layers use full-head k/v (nHead, not nHeadKv) and carry no RoPE;
+        // position information lives in the recurrent state.
+        const bool gdnLayer =
+            gf_.getU32(arch + ".attention.layer_" + std::to_string(l) + ".gdn", 0) != 0;
+        if (gdnLayer) {
+            lw.mixer = MixerKind::Gdn;
+            lw.mixerFn = &FrostMolModel::mixGdn;
+            lw.qW = &gf_.tensor(p + "attn_q.weight");
+            lw.kW = &gf_.tensor(p + "attn_k.weight");
+            lw.vW = &gf_.tensor(p + "attn_v.weight");
+            lw.oW = &gf_.tensor(p + "attn_output.weight");
+            lw.gdnGateW = &gf_.tensor(p + "attn_gate.weight");
+            lw.gdnBetaW = &gf_.tensor(p + "attn_beta.weight");
+        } else {
+            lw.mixer = MixerKind::FullGqa;
+            lw.mixerFn = &FrostMolModel::mixFullGqa;
+            lw.qW = &gf_.tensor(p + "attn_q.weight");
+            lw.kW = &gf_.tensor(p + "attn_k.weight");
+            lw.vW = &gf_.tensor(p + "attn_v.weight");
+            lw.oW = &gf_.tensor(p + "attn_output.weight");
+        }
         if (gf_.hasTensor(p + "attn_q.bias")) lw.qB = loadFloats(gf_.tensor(p + "attn_q.bias"));
         if (gf_.hasTensor(p + "attn_k.bias")) lw.kB = loadFloats(gf_.tensor(p + "attn_k.bias"));
         if (gf_.hasTensor(p + "attn_v.bias")) lw.vB = loadFloats(gf_.tensor(p + "attn_v.bias"));
@@ -166,10 +199,21 @@ void FrostMolModel::loadFrostMol(int maxCtx) {
                 throw std::runtime_error("权重维度异常: blk." + std::to_string(l) + "." + what);
             }
         };
-        expectDims(lw.qW, cfg_.nEmbd, cfg_.nHead * cfg_.headDim, "attn_q.weight");
-        expectDims(lw.kW, cfg_.nEmbd, cfg_.nHeadKv * cfg_.headDim, "attn_k.weight");
-        expectDims(lw.vW, cfg_.nEmbd, cfg_.nHeadKv * cfg_.headDim, "attn_v.weight");
-        expectDims(lw.oW, cfg_.nHead * cfg_.headDim, cfg_.nEmbd, "attn_output.weight");
+        if (gdnLayer) {
+            // GDN (P3): full-head q/k/v, per-head sigmoid gates; no QK-Norm,
+            // no RoPE (the recurrent state carries position information).
+            expectDims(lw.qW, cfg_.nEmbd, cfg_.nHead * cfg_.headDim, "attn_q.weight");
+            expectDims(lw.kW, cfg_.nEmbd, cfg_.nHead * cfg_.headDim, "attn_k.weight");
+            expectDims(lw.vW, cfg_.nEmbd, cfg_.nHead * cfg_.headDim, "attn_v.weight");
+            expectDims(lw.oW, cfg_.nHead * cfg_.headDim, cfg_.nEmbd, "attn_output.weight");
+            expectDims(lw.gdnGateW, cfg_.nEmbd, cfg_.nHead, "attn_gate.weight");
+            expectDims(lw.gdnBetaW, cfg_.nEmbd, cfg_.nHead, "attn_beta.weight");
+        } else {
+            expectDims(lw.qW, cfg_.nEmbd, cfg_.nHead * cfg_.headDim, "attn_q.weight");
+            expectDims(lw.kW, cfg_.nEmbd, cfg_.nHeadKv * cfg_.headDim, "attn_k.weight");
+            expectDims(lw.vW, cfg_.nEmbd, cfg_.nHeadKv * cfg_.headDim, "attn_v.weight");
+            expectDims(lw.oW, cfg_.nHead * cfg_.headDim, cfg_.nEmbd, "attn_output.weight");
+        }
         expectDims(lw.gateW, cfg_.nEmbd, cfg_.nFfn, "ffn_gate.weight");
         expectDims(lw.upW, cfg_.nEmbd, cfg_.nFfn, "ffn_up.weight");
         expectDims(lw.downW, cfg_.nFfn, cfg_.nEmbd, "ffn_down.weight");
@@ -177,6 +221,21 @@ void FrostMolModel::loadFrostMol(int maxCtx) {
 
     cfg_.kvRowLen = 2 * cfg_.nHeadKv * cfg_.headDim;
     ropeHalf_ = cfg_.headDim / 2;
+    readLayerWindows(arch);
+}
+
+void FrostMolModel::readLayerWindows(const std::string& arch) {
+    // Per-layer hybrid sliding windows (P1): "{arch}.attention.slide_window" is
+    // the global default, "{arch}.attention.layer_{l}.slide_window" overrides
+    // layer l. 0 = full attention. The env FIMBULVETR_KV_WINDOW (already in
+    // cfg_.kvWindow) overrides ALL layers when set (A/B semantics unchanged).
+    const int swGlobal = (int)gf_.getU32(arch + ".attention.slide_window", 0);
+    layerWindows_.assign((size_t)std::max(cfg_.nLayer, 0), swGlobal);
+    for (int l = 0; l < cfg_.nLayer; l++) {
+        layerWindows_[(size_t)l] =
+            (int)gf_.getU32(arch + ".attention.layer_" + std::to_string(l) + ".slide_window",
+                            (uint32_t)layerWindows_[(size_t)l]);
+    }
 }
 
 void FrostMolModel::loadFimbulvetr(int maxCtx) {
@@ -247,6 +306,10 @@ void FrostMolModel::loadFimbulvetr(int maxCtx) {
     for (int l = 0; l < cfg_.nLayer; l++) {
         const std::string p = "blk." + std::to_string(l) + ".";
         Layer& lw = layers_[(size_t)l];
+        lw.mixer = MixerKind::Mla;
+        lw.mixerFn = &FrostMolModel::mixMla;
+        lw.ffn = l < cfg_.nDenseLayer ? FfnKind::Dense : FfnKind::MoE;
+        lw.ffnFn = lw.ffn == FfnKind::MoE ? &FrostMolModel::ffnMoe : &FrostMolModel::ffnDense;
         lw.attnNorm = loadFloats(gf_.tensor(p + "attn_norm.weight"));
         lw.ffnNorm = loadFloats(gf_.tensor(p + "ffn_norm.weight"));
         auto expect2 = [&](const GgufTensor* t, int c, int rows, const char* what) {
@@ -292,7 +355,6 @@ void FrostMolModel::loadFimbulvetr(int maxCtx) {
             expect2(lw.downW, cfg_.nFfn, cfg_.nEmbd, "ffn_down.weight");
         } else {
             if (!moeModel) throw std::runtime_error("GGUF 声明了 MoE 层但 expert_count <= 1");
-            lw.moe = true;
             lw.gateInp = loadFloats(gf_.tensor(p + "ffn_gate_inp.weight"));
             if ((int)lw.gateInp.size() != cfg_.nEmbd * cfg_.nExpert) {
                 throw std::runtime_error("ffn_gate_inp.weight 形状与 expert_count/embedding 不一致");
@@ -317,20 +379,47 @@ void FrostMolModel::loadFimbulvetr(int maxCtx) {
     // Cache row layout for MLA: [k_nope (nHead*qkNope) | k_pe (ropeDim) | v (nHead*vHeadDim)].
     cfg_.kvRowLen = cfg_.nHead * qkNope + cfg_.ropeDim + cfg_.nHead * cfg_.vHeadDim;
     ropeHalf_ = cfg_.ropeDim / 2;
+    readLayerWindows(arch);
 }
 
-void FrostMolModel::allocKvCache() {
+void FrostMolModel::allocLayerStates() {
     if (cfg_.kvWindow >= cfg_.nCtx) cfg_.kvWindow = 0;
-    cfg_.kvSlots = cfg_.kvWindow > 0 ? cfg_.kvWindow : cfg_.nCtx;
-    const size_t slots = (size_t)cfg_.kvSlots;
+    kv_.assign((size_t)cfg_.nLayer, LayerState{});
     const size_t rowLen = (size_t)cfg_.kvRowLen;
-    if (cfg_.kvFp16) {
-        kvCache16_.assign((size_t)cfg_.nLayer, std::vector<uint16_t>(slots * rowLen, 0));
-        kvCache_.clear();
-    } else {
-        kvCache_.assign((size_t)cfg_.nLayer, std::vector<float>(slots * rowLen, 0.f));
-        kvCache16_.clear();
+    // Q4_0 rows are padded up to whole 32-value blocks; the pad tail is
+    // quantized/dequantized as exact zeros and never read by attention.
+    const size_t q4RowBlocks = (rowLen + 31) / 32;
+    int minSlots = cfg_.nCtx;
+    for (int l = 0; l < cfg_.nLayer; l++) {
+        LayerState& st = kv_[(size_t)l];
+        // GDN layers (P3) carry a recurrent matrix state instead of KV rows:
+        // no token slots, and they are excluded from the prefix-fit minimum.
+        if (layers_[(size_t)l].mixer == MixerKind::Gdn) {
+            st.window = 0;
+            st.slots = 0;
+            st.gdnState.assign((size_t)cfg_.nHead * (size_t)cfg_.headDim * (size_t)cfg_.headDim, 0.f);
+            continue;
+        }
+        // Effective window: the env-forced global window wins, otherwise the
+        // per-layer metadata window; windows >= nCtx collapse to full context.
+        int w = cfg_.kvWindow > 0 ? cfg_.kvWindow : layerWindows_[(size_t)l];
+        if (w >= cfg_.nCtx) w = 0;
+        st.window = w;
+        st.slots = w > 0 ? w : cfg_.nCtx;
+        minSlots = std::min(minSlots, st.slots);
+        const size_t elems = (size_t)st.slots * rowLen;
+        if (cfg_.kvQ4) {
+            st.rows4.assign((size_t)st.slots * q4RowBlocks * 18, 0);
+        } else if (cfg_.kvFp8) {
+            st.rows8.assign(elems, 0);
+        } else if (cfg_.kvFp16) {
+            st.rows16.assign(elems, 0);
+        } else {
+            st.rows32.assign(elems, 0.f);
+        }
     }
+    // Prefix-fit budget: every layer must be able to hold the prefix rows.
+    cfg_.kvSlots = minSlots;
 }
 
 void FrostMolModel::allocScratch() {
@@ -353,6 +442,30 @@ void FrostMolModel::allocScratch() {
     downTmp_.assign((size_t)cfg_.nEmbd, 0.f);
     routerScores_.assign((size_t)cfg_.nExpert, 0.f);
     routerIdx_.assign((size_t)cfg_.nExpert, 0);
+    // MoE batched-path scratch (P2): one buffer set sized by the top-k slot
+    // count; allocated when any layer routes through the MoE FFN.
+    const bool anyMoe = std::any_of(layers_.begin(), layers_.end(), [](const Layer& lw) {
+        return lw.ffn == FfnKind::MoE;
+    });
+    if (anyMoe) {
+        const size_t slots = (size_t)std::max(cfg_.nExpertUsed, 0) * (size_t)std::max(cfg_.nFfnExpert, 1);
+        moeGate_.assign(slots, 0.f);
+        moeUp_.assign(slots, 0.f);
+        moeAct_.assign(slots, 0.f);
+        moeDown_.assign((size_t)std::max(cfg_.nExpertUsed, 0) * (size_t)cfg_.nEmbd, 0.f);
+    }
+    // GDN scratch (P3): allocated only when the stack actually contains GDN
+    // layers; k/v share one full-head buffer, gates are two nHead vectors.
+    const bool anyGdn = std::any_of(layers_.begin(), layers_.end(), [](const Layer& lw) {
+        return lw.mixer == MixerKind::Gdn;
+    });
+    if (anyGdn) {
+        // [k | v] back-to-back in one buffer: both projections are written
+        // before the per-head state update reads them.
+        gdnKv_.assign((size_t)2 * (size_t)cfg_.nHead * (size_t)cfg_.headDim, 0.f);
+        gdnDecay_.assign((size_t)cfg_.nHead, 0.f);
+        gdnBeta_.assign((size_t)cfg_.nHead, 0.f);
+    }
 }
 
 void FrostMolModel::buildRopeTables() {
@@ -375,9 +488,14 @@ void FrostMolModel::buildRopeTables() {
 
 void FrostMolModel::clearPrefix() {
     prefixLen_ = 0;
-    prefixKv_.clear();
-    prefixKv16_.clear();
     prefixLogits_.clear();
+    for (LayerState& st : kv_) {
+        st.snap32.clear();
+        st.snap16.clear();
+        st.snap8.clear();
+        st.snap4.clear();
+        st.gdnSnap.clear();
+    }
 }
 
 int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
@@ -386,25 +504,35 @@ int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
     if ((int)tokens.size() > cfg_.nCtx) {
         throw std::runtime_error("prefix 长度超过上下文");
     }
-    if (cfg_.kvWindow > 0 && (int)tokens.size() > cfg_.kvSlots) {
-        throw std::runtime_error("prefix 长度超过 KV 滑窗");
+    // kvSlots is the minimum slot count across all KV layers, which already
+    // accounts for per-layer metadata windows (P1) as well as the env-forced
+    // global window; gate on it so a windowed layer can never snapshot out of
+    // bounds below.
+    if ((int)tokens.size() > cfg_.kvSlots) {
+        throw std::runtime_error("prefix 长度超过 KV 缓存容量");
     }
     prefill(tokens, 0);
     prefixLen_ = (int)tokens.size();
     prefixLogits_ = logits_;
     const int rowLen = cfg_.kvRowLen;
     const size_t copyFloats = (size_t)prefixLen_ * (size_t)rowLen;
-    if (cfg_.kvFp16) {
-        prefixKv16_.resize((size_t)cfg_.nLayer);
-        for (int l = 0; l < cfg_.nLayer; l++) {
-            prefixKv16_[(size_t)l].assign(kvCache16_[(size_t)l].begin(),
-                                          kvCache16_[(size_t)l].begin() + (std::ptrdiff_t)copyFloats);
+    // LayerState::snapshot: each layer keeps only the prefix-covered span of
+    // its KV rows. GDN layers snapshot their whole recurrent state instead
+    // (the delta-rule state is position-independent).
+    for (LayerState& st : kv_) {
+        if (!st.gdnState.empty()) {
+            st.gdnSnap = st.gdnState;
+            continue;
         }
-    } else {
-        prefixKv_.resize((size_t)cfg_.nLayer);
-        for (int l = 0; l < cfg_.nLayer; l++) {
-            prefixKv_[(size_t)l].assign(kvCache_[(size_t)l].begin(),
-                                        kvCache_[(size_t)l].begin() + (std::ptrdiff_t)copyFloats);
+        if (cfg_.kvQ4) {
+            st.snap4.assign(st.rows4.begin(),
+                            st.rows4.begin() + (std::ptrdiff_t)((size_t)prefixLen_ * ((cfg_.kvRowLen + 31) / 32) * 18));
+        } else if (cfg_.kvFp8) {
+            st.snap8.assign(st.rows8.begin(), st.rows8.begin() + (std::ptrdiff_t)copyFloats);
+        } else if (cfg_.kvFp16) {
+            st.snap16.assign(st.rows16.begin(), st.rows16.begin() + (std::ptrdiff_t)copyFloats);
+        } else {
+            st.snap32.assign(st.rows32.begin(), st.rows32.begin() + (std::ptrdiff_t)copyFloats);
         }
     }
     return prefixLen_;
@@ -412,23 +540,31 @@ int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
 
 void FrostMolModel::reset() {
     if (prefixLen_ > 0 && prefixLen_ <= cfg_.kvSlots) {
-        if (cfg_.kvFp16) {
-            for (int l = 0; l < cfg_.nLayer; l++) {
-                std::fill(kvCache16_[(size_t)l].begin(), kvCache16_[(size_t)l].end(), (uint16_t)0);
-                std::copy(prefixKv16_[(size_t)l].begin(), prefixKv16_[(size_t)l].end(),
-                          kvCache16_[(size_t)l].begin());
+        // LayerState::restore: zero the active storage and rewind to the
+        // prefix snapshot (no re-prefill).
+        for (LayerState& st : kv_) {
+            if (!st.gdnSnap.empty()) {
+                std::copy(st.gdnSnap.begin(), st.gdnSnap.end(), st.gdnState.begin());
+                continue;
             }
-        } else {
-            for (int l = 0; l < cfg_.nLayer; l++) {
-                std::fill(kvCache_[(size_t)l].begin(), kvCache_[(size_t)l].end(), 0.f);
-                std::copy(prefixKv_[(size_t)l].begin(), prefixKv_[(size_t)l].end(), kvCache_[(size_t)l].begin());
+            if (cfg_.kvQ4) {
+                std::fill(st.rows4.begin(), st.rows4.end(), (uint8_t)0);
+                std::copy(st.snap4.begin(), st.snap4.end(), st.rows4.begin());
+            } else if (cfg_.kvFp8) {
+                std::fill(st.rows8.begin(), st.rows8.end(), (uint8_t)0);
+                std::copy(st.snap8.begin(), st.snap8.end(), st.rows8.begin());
+            } else if (cfg_.kvFp16) {
+                std::fill(st.rows16.begin(), st.rows16.end(), (uint16_t)0);
+                std::copy(st.snap16.begin(), st.snap16.end(), st.rows16.begin());
+            } else {
+                std::fill(st.rows32.begin(), st.rows32.end(), 0.f);
+                std::copy(st.snap32.begin(), st.snap32.end(), st.rows32.begin());
             }
         }
         nPast_ = prefixLen_;
         if ((int)prefixLogits_.size() == cfg_.nVocab) logits_ = prefixLogits_;
     } else {
-        for (auto& c : kvCache_) std::fill(c.begin(), c.end(), 0.f);
-        for (auto& c : kvCache16_) std::fill(c.begin(), c.end(), (uint16_t)0);
+        for (LayerState& st : kv_) st.clearRows();
         nPast_ = 0;
     }
     clearExpertStats();
@@ -438,20 +574,37 @@ void FrostMolModel::clearExpertStats() {
     std::fill(expertLoads_.begin(), expertLoads_.end(), (uint64_t)0);
 }
 
-int FrostMolModel::slotOf(int pos) const {
-    // Sliding window uses a ring buffer: slot = pos % slots keeps the last
-    // kvWindow positions resident with O(1) writes and no row shifting.
-    return cfg_.kvWindow > 0 ? (pos % cfg_.kvSlots) : pos;
+int FrostMolModel::slotOf(int layer, int pos) const {
+    // Sliding window uses a ring buffer per layer: slot = pos % slots keeps
+    // the last `window` positions resident with O(1) writes and no row shift.
+    const LayerState& st = kv_[(size_t)layer];
+    return st.window > 0 ? (pos % st.slots) : pos;
 }
 
 void FrostMolModel::cacheWriteRow(int layer, int slot, const float* row) {
     const int rowLen = cfg_.kvRowLen;
-    if (cfg_.kvFp16) {
-        uint16_t* dst = kvCache16_[(size_t)layer].data() + (size_t)slot * (size_t)rowLen;
+    LayerState& st = kv_[(size_t)layer];
+    if (cfg_.kvQ4) {
+        // Whole 32-value blocks quantized straight from the row; a partial
+        // tail block is padded with zeros so the block stays exact-0 on read.
+        const size_t rowBlocks = ((size_t)rowLen + 31) / 32;
+        uint8_t* dst = st.rows4.data() + (size_t)slot * rowBlocks * 18;
+        const int full = rowLen / 32;
+        if (full > 0) q4_0QuantizeRow(row, dst, full * 32);
+        if (rowLen % 32 != 0) {
+            float pad[32] = {0.f};
+            // `full` counts whole blocks; the tail source is row + full*32 floats.
+            std::memcpy(pad, row + (size_t)full * 32, (size_t)(rowLen % 32) * sizeof(float));
+            q4_0QuantizeRow(pad, dst + (size_t)full * 18, 32);
+        }
+    } else if (cfg_.kvFp8) {
+        uint8_t* dst = st.rows8.data() + (size_t)slot * (size_t)rowLen;
+        for (int i = 0; i < rowLen; i++) dst[i] = fp32ToE4m3(row[i]);
+    } else if (cfg_.kvFp16) {
+        uint16_t* dst = st.rows16.data() + (size_t)slot * (size_t)rowLen;
         for (int i = 0; i < rowLen; i++) dst[i] = fp32ToFp16(row[i]);
     } else {
-        std::memcpy(kvCache_[(size_t)layer].data() + (size_t)slot * (size_t)rowLen, row,
-                    (size_t)rowLen * sizeof(float));
+        std::memcpy(st.rows32.data() + (size_t)slot * (size_t)rowLen, row, (size_t)rowLen * sizeof(float));
     }
 }
 
@@ -514,7 +667,41 @@ void FrostMolModel::projectLogits() {
     }
 }
 
-void FrostMolModel::attentionFrostMol(int layer, int pos) {
+void FrostMolModel::projectFullGqa(int layer) {
+    // TokenMixer::FullGqa projection stage (P4 split): QKV projections
+    // (optional biases) + optional per-head QK-RMSNorm. RoPE, the KV row
+    // write and attention live in attendFullGqa so the batched verify path
+    // can reuse them unchanged per token.
+    Layer& lw = layers_[(size_t)layer];
+    const int nHead = cfg_.nHead;
+    const int nHeadKv = cfg_.nHeadKv;
+    const int hd = cfg_.headDim;
+
+    matvec(*lw.qW, h_.data(), q_.data(), lw.qB.empty() ? nullptr : lw.qB.data());
+    matvec(*lw.kW, h_.data(), k_.data(), lw.kB.empty() ? nullptr : lw.kB.data());
+    matvec(*lw.vW, h_.data(), v_.data(), lw.vB.empty() ? nullptr : lw.vB.data());
+
+    // Optional QK-Norm: per-head RMSNorm before RoPE (matches training).
+    if (!lw.qNorm.empty()) {
+        for (int h = 0; h < nHead; h++) {
+            float* p = q_.data() + (size_t)h * (size_t)hd;
+            rmsnorm(p, p, lw.qNorm.data(), hd);
+        }
+    }
+    if (!lw.kNorm.empty()) {
+        for (int h = 0; h < nHeadKv; h++) {
+            float* p = k_.data() + (size_t)h * (size_t)hd;
+            rmsnorm(p, p, lw.kNorm.data(), hd);
+        }
+    }
+}
+
+void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float* v) {
+    // TokenMixer::FullGqa attention stage (P4 split): rotate-half RoPE -> KV
+    // row write -> GQA attention. Input q/k/v point at one token's slices
+    // (per-token path passes q_/k_/v_; the batched path passes slots of the
+    // batched scratch); output goes to attnOut_ (oProj and residual are the
+    // shell's job).
     const int nHead = cfg_.nHead;
     const int nHeadKv = cfg_.nHeadKv;
     const int hd = cfg_.headDim;
@@ -522,25 +709,53 @@ void FrostMolModel::attentionFrostMol(int layer, int pos) {
     const int nRep = nHead / nHeadKv;
     const int rowLen = cfg_.kvRowLen;
     const float scale = 1.0f / sqrtf((float)hd);
-    const int windowStart = cfg_.kvWindow > 0 ? std::max(0, pos - cfg_.kvWindow + 1) : 0;
+    const LayerState& kst = kv_[(size_t)layer];
+    const int windowStart = kst.window > 0 ? std::max(0, pos - kst.window + 1) : 0;
     const int nTok = pos - windowStart + 1;
 
-    // In fp16 KV mode decode the window rows once into a scratch buffer so the
-    // attention inner loops stay the same float kernels as the fp32 path.
+    applyRopeAt(q, nHead, hd, hd, pos);
+    applyRopeAt(k, nHeadKv, hd, hd, pos);
+
+    float* row = cacheRow_.data();
+    std::memcpy(row, k, (size_t)kvDim * sizeof(float));
+    std::memcpy(row + kvDim, v, (size_t)kvDim * sizeof(float));
+    cacheWriteRow(layer, slotOf(layer, pos), row);
+
+    // In Q4/fp16/fp8 KV mode decode the window rows once into a scratch buffer
+    // so the attention inner loops stay the same float kernels as the fp32 path.
     std::vector<float> decoded;
-    if (cfg_.kvFp16) {
-        decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint16_t* src = kvCache16_[(size_t)layer].data();
+    // Q4 rows decode into the block-padded width (stride 32-aligned); the pad
+    // tail holds exact zeros and is never read by the attention offsets.
+    const size_t q4Stride = ((size_t)rowLen + 31) / 32 * 32;
+    if (cfg_.kvQ4) {
+        decoded.resize((size_t)nTok * q4Stride);
+        const uint8_t* src = kv_[(size_t)layer].rows4.data();
         for (int i = 0; i < nTok; i++) {
-            const uint16_t* srow = src + (size_t)slotOf(windowStart + i) * (size_t)rowLen;
+            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
+            ggmlDequantRow(2, srow, decoded.data() + (size_t)i * q4Stride, (int)q4Stride);
+        }
+    } else if (cfg_.kvFp8) {
+        decoded.resize((size_t)nTok * (size_t)rowLen);
+        const uint8_t* src = kv_[(size_t)layer].rows8.data();
+        for (int i = 0; i < nTok; i++) {
+            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
+            for (int j = 0; j < rowLen; j++) drow[j] = e4m3ToFp32(srow[j]);
+        }
+    } else if (cfg_.kvFp16) {
+        decoded.resize((size_t)nTok * (size_t)rowLen);
+        const uint16_t* src = kv_[(size_t)layer].rows16.data();
+        for (int i = 0; i < nTok; i++) {
+            const uint16_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = fp16ToFp32(srow[j]);
         }
     }
-    const float* f32Base = cfg_.kvFp16 ? nullptr : kvCache_[(size_t)layer].data();
+    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kv_[(size_t)layer].rows32.data();
     auto rowAt = [&](int t) -> const float* {
-        if (cfg_.kvFp16) return decoded.data() + (size_t)(t - windowStart) * (size_t)rowLen;
-        return f32Base + (size_t)slotOf(t) * (size_t)rowLen;
+        if (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16)
+            return decoded.data() + (size_t)(t - windowStart) * (cfg_.kvQ4 ? q4Stride : (size_t)rowLen);
+        return f32Base + (size_t)slotOf(layer, t) * (size_t)rowLen;
     };
 
     // Parallelize over query heads: each head's QK^T / softmax / weighted-sum is
@@ -550,7 +765,7 @@ void FrostMolModel::attentionFrostMol(int layer, int pos) {
         if ((int)localScores.size() < nTok) localScores.resize((size_t)nTok);
         for (int h = b; h < e; h++) {
             const int kvh = h / nRep;
-            const float* qp = q_.data() + (size_t)h * (size_t)hd;
+            const float* qp = q + (size_t)h * (size_t)hd;
             float maxS = -1e30f;
             for (int t = windowStart; t <= pos; t++) {
                 const float* rp = rowAt(t);
@@ -576,7 +791,96 @@ void FrostMolModel::attentionFrostMol(int layer, int pos) {
     });
 }
 
-void FrostMolModel::attentionFimbulvetr(int layer, int pos) {
+void FrostMolModel::mixFullGqa(int layer, int pos) {
+    projectFullGqa(layer);
+    attendFullGqa(layer, pos, q_.data(), k_.data(), v_.data());
+}
+
+void FrostMolModel::mixGdn(int layer, int pos) {
+    // TokenMixer::Gdn (P3): Gated DeltaNet linear attention. Per head, the
+    // recurrent matrix S [dk x dv] is updated with the gated delta rule
+    //   S <- g * S + beta * k (v - S^T k)^T
+    // and the output y = S^T q is read from the UPDATED state (canonical GDN
+    // formulation). No RoPE: position information is carried by the
+    // recurrence. Input is the shell-normalized attnNorm(h_); output goes to
+    // attnOut_ (oProj and residual are the shell's job).
+    Layer& lw = layers_[(size_t)layer];
+    const int nHead = cfg_.nHead;
+    const int hd = cfg_.headDim;
+
+    matvec(*lw.qW, h_.data(), q_.data(), nullptr);
+    matvec(*lw.kW, h_.data(), gdnKv_.data(), nullptr);
+    matvec(*lw.vW, h_.data(), gdnKv_.data() + (size_t)nHead * (size_t)hd, nullptr);
+    matvec(*lw.gdnGateW, h_.data(), gdnDecay_.data(), nullptr);
+    matvec(*lw.gdnBetaW, h_.data(), gdnBeta_.data(), nullptr);
+    for (int h = 0; h < nHead; h++) {
+        gdnDecay_[(size_t)h] = 1.0f / (1.0f + expf(-gdnDecay_[(size_t)h])); // sigmoid decay in (0,1)
+        gdnBeta_[(size_t)h] = 1.0f / (1.0f + expf(-gdnBeta_[(size_t)h]));   // delta-rule learning rate
+    }
+
+    float* S = kv_[(size_t)layer].gdnState.data();
+    const float* k = gdnKv_.data();
+    const float* v = gdnKv_.data() + (size_t)nHead * (size_t)hd;
+    // Heads are independent (each owns its own S slice), so the state update
+    // parallelizes over heads exactly like attention over query heads.
+    pool_->parallelFor(nHead, [&](int b, int e) {
+        thread_local std::vector<float> sk; // S^T k / delta scratch [hd]
+        if ((int)sk.size() < hd) sk.resize((size_t)hd);
+        for (int h = b; h < e; h++) {
+            const float* qp = q_.data() + (size_t)h * (size_t)hd;
+            const float* kp = k + (size_t)h * (size_t)hd;
+            const float* vp = v + (size_t)h * (size_t)hd;
+            float* Sh = S + (size_t)h * (size_t)hd * (size_t)hd;
+            const float g = gdnDecay_[(size_t)h];
+            const float beta = gdnBeta_[(size_t)h];
+            for (int j = 0; j < hd; j++) { // sk = S^T k (old state)
+                float s = 0.f;
+                for (int i = 0; i < hd; i++) s += Sh[(size_t)i * (size_t)hd + (size_t)j] * kp[i];
+                sk[(size_t)j] = s;
+            }
+            for (int j = 0; j < hd; j++) sk[(size_t)j] = vp[j] - sk[(size_t)j]; // delta = v - S^T k
+            for (int i = 0; i < hd; i++) {
+                const float ki = beta * kp[i];
+                float* row = Sh + (size_t)i * (size_t)hd;
+                for (int j = 0; j < hd; j++) row[j] = g * row[j] + ki * sk[(size_t)j];
+            }
+            float* op = attnOut_.data() + (size_t)h * (size_t)hd;
+            for (int j = 0; j < hd; j++) { // y = S^T q (updated state)
+                float s = 0.f;
+                for (int i = 0; i < hd; i++) s += Sh[(size_t)i * (size_t)hd + (size_t)j] * qp[i];
+                op[j] = s;
+            }
+        }
+    });
+    (void)pos; // state-based mixer: the position does not address any cache
+}
+
+void FrostMolModel::projectMla(int layer) {
+    // TokenMixer::Mla projection stage (P4 split): Q path (optional q_a ->
+    // RMSNorm -> q_b low-rank compression) -> KV path (kv_a compressed latent
+    // -> RMSNorm -> kv_b expansion into per-head [k_nope | v] blocks).
+    // Partial RoPE, the MLA-layout row write and attention live in attendMla.
+    Layer& lw = layers_[(size_t)layer];
+
+    // Query path: optionally compress through q_a + RMSNorm before q_b.
+    if (cfg_.qLoraRank > 0) {
+        matvec(*lw.qAW, h_.data(), qLat_.data(), nullptr);
+        rmsnorm(qLat_.data(), qLat_.data(), lw.qANorm.data(), cfg_.qLoraRank);
+        matvec(*lw.qBW, qLat_.data(), q_.data(), nullptr);
+    } else {
+        matvec(*lw.qW, h_.data(), q_.data(), nullptr);
+    }
+    // KV path: kv_a emits [c_kv (kvLoraRank) | k_pe (ropeDim)]; after the
+    // latent RMSNorm, kv_b expands c_kv into per-head [k_nope | v] blocks.
+    matvec(*lw.kvAW, h_.data(), k_.data(), nullptr);
+    rmsnorm(k_.data(), k_.data(), lw.kvANorm.data(), cfg_.kvLoraRank);
+    matvec(*lw.kvBW, k_.data(), v_.data(), nullptr);
+}
+
+void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) {
+    // TokenMixer::Mla attention stage (P4 split): partial RoPE (q rope segment
+    // + shared k_pe) -> MLA-layout KV row write -> attention. q/k/v point at
+    // one token's slices; output goes to attnOut_.
     const int nHead = cfg_.nHead;
     const int hd = cfg_.headDim;
     const int ropeDim = cfg_.ropeDim;
@@ -586,30 +890,63 @@ void FrostMolModel::attentionFimbulvetr(int layer, int pos) {
     const int kPeOff = nHead * qkNope;
     const int vOff = kPeOff + ropeDim;
     const float scale = 1.0f / sqrtf((float)hd);
-    const int windowStart = cfg_.kvWindow > 0 ? std::max(0, pos - cfg_.kvWindow + 1) : 0;
+    const LayerState& kst = kv_[(size_t)layer];
+    const int windowStart = kst.window > 0 ? std::max(0, pos - kst.window + 1) : 0;
     const int nTok = pos - windowStart + 1;
 
+    applyRopeAt(q + qkNope, nHead, hd, ropeDim, pos);
+    applyRopeAt(k + cfg_.kvLoraRank, 1, ropeDim, ropeDim, pos);
+
+    float* row = cacheRow_.data();
+    const int kOffV = kPeOff + ropeDim;
+    for (int h = 0; h < nHead; h++) {
+        const float* src = v + (size_t)h * (size_t)(qkNope + vhd);
+        std::memcpy(row + (size_t)h * (size_t)qkNope, src, (size_t)qkNope * sizeof(float));
+        std::memcpy(row + (size_t)kOffV + (size_t)h * (size_t)vhd, src + qkNope, (size_t)vhd * sizeof(float));
+    }
+    std::memcpy(row + (size_t)kPeOff, k + cfg_.kvLoraRank, (size_t)ropeDim * sizeof(float));
+    cacheWriteRow(layer, slotOf(layer, pos), row);
+
     std::vector<float> decoded;
-    if (cfg_.kvFp16) {
-        decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint16_t* src = kvCache16_[(size_t)layer].data();
+    // Q4 rows decode into the block-padded width (stride 32-aligned); the pad
+    // tail holds exact zeros and is never read by the attention offsets.
+    const size_t q4Stride = ((size_t)rowLen + 31) / 32 * 32;
+    if (cfg_.kvQ4) {
+        decoded.resize((size_t)nTok * q4Stride);
+        const uint8_t* src = kv_[(size_t)layer].rows4.data();
         for (int i = 0; i < nTok; i++) {
-            const uint16_t* srow = src + (size_t)slotOf(windowStart + i) * (size_t)rowLen;
+            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
+            ggmlDequantRow(2, srow, decoded.data() + (size_t)i * q4Stride, (int)q4Stride);
+        }
+    } else if (cfg_.kvFp8) {
+        decoded.resize((size_t)nTok * (size_t)rowLen);
+        const uint8_t* src = kv_[(size_t)layer].rows8.data();
+        for (int i = 0; i < nTok; i++) {
+            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
+            for (int j = 0; j < rowLen; j++) drow[j] = e4m3ToFp32(srow[j]);
+        }
+    } else if (cfg_.kvFp16) {
+        decoded.resize((size_t)nTok * (size_t)rowLen);
+        const uint16_t* src = kv_[(size_t)layer].rows16.data();
+        for (int i = 0; i < nTok; i++) {
+            const uint16_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = fp16ToFp32(srow[j]);
         }
     }
-    const float* f32Base = cfg_.kvFp16 ? nullptr : kvCache_[(size_t)layer].data();
+    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kv_[(size_t)layer].rows32.data();
     auto rowAt = [&](int t) -> const float* {
-        if (cfg_.kvFp16) return decoded.data() + (size_t)(t - windowStart) * (size_t)rowLen;
-        return f32Base + (size_t)slotOf(t) * (size_t)rowLen;
+        if (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16)
+            return decoded.data() + (size_t)(t - windowStart) * (cfg_.kvQ4 ? q4Stride : (size_t)rowLen);
+        return f32Base + (size_t)slotOf(layer, t) * (size_t)rowLen;
     };
 
     pool_->parallelFor(nHead, [&](int b, int e) {
         thread_local std::vector<float> localScores;
         if ((int)localScores.size() < nTok) localScores.resize((size_t)nTok);
         for (int h = b; h < e; h++) {
-            const float* qp = q_.data() + (size_t)h * (size_t)hd; // q_nope | q_pe
+            const float* qp = q + (size_t)h * (size_t)hd; // q_nope | q_pe
             const float* qPe = qp + qkNope;
             float maxS = -1e30f;
             for (int t = windowStart; t <= pos; t++) {
@@ -638,7 +975,65 @@ void FrostMolModel::attentionFimbulvetr(int layer, int pos) {
     });
 }
 
-void FrostMolModel::denseFfn(const Layer& lw, const float* x, float* out) {
+void FrostMolModel::mixMla(int layer, int pos) {
+    projectMla(layer);
+    attendMla(layer, pos, q_.data(), k_.data(), v_.data());
+}
+
+int FrostMolModel::expertCacheFind(int layer, int expert) const {
+    for (size_t i = 0; i < expertCache_.size(); i++) {
+        if (expertCache_[i].layer == layer && expertCache_[i].expert == expert) return (int)i;
+    }
+    return -1;
+}
+
+int FrostMolModel::expertCacheFill(int layer, int expert) {
+    expertUseClock_++;
+    int idx = expertCacheFind(layer, expert);
+    if (idx >= 0) {
+        expertCache_[(size_t)idx].lastUse = expertUseClock_;
+        return idx;
+    }
+    if (expertCacheCap_ == 0) return -1;
+    if ((int)expertCache_.size() >= (int)expertCacheCap_) {
+        // LRU eviction: drop the entry with the smallest use clock.
+        size_t victim = 0;
+        for (size_t i = 1; i < expertCache_.size(); i++) {
+            if (expertCache_[i].lastUse < expertCache_[victim].lastUse) victim = i;
+        }
+        idx = (int)victim;
+    } else {
+        expertCache_.emplace_back();
+        idx = (int)expertCache_.size() - 1;
+    }
+    ExpertCacheEntry& ce = expertCache_[(size_t)idx];
+    ce.layer = layer;
+    ce.expert = expert;
+    ce.lastUse = expertUseClock_;
+    const Layer& lw = layers_[(size_t)layer];
+    const int d = cfg_.nEmbd;
+    const int ffnE = cfg_.nFfnExpert;
+    // Dequantize the three expert slices into row-major fp32 copies; values
+    // are exactly what the quantized kernels produce per block, so the only
+    // numerical difference vs the L0 path is the dot-product accumulation
+    // order of the F32 kernel.
+    auto deq = [&](const GgufTensor& t, int outRows, int cols, std::vector<float>& dst) {
+        const size_t rowBytes = ggmlRowBytes(t.type, cols);
+        const uint8_t* base = gf_.tensorData(t) + (size_t)expert * (size_t)outRows * rowBytes;
+        dst.resize((size_t)outRows * (size_t)cols);
+        for (int r = 0; r < outRows; r++) {
+            ggmlDequantRow(t.type, base + (size_t)r * rowBytes, dst.data() + (size_t)r * (size_t)cols, cols);
+        }
+    };
+    deq(*lw.gateExpW, ffnE, d, ce.gate);
+    deq(*lw.upExpW, ffnE, d, ce.up);
+    deq(*lw.downExpW, d, ffnE, ce.down);
+    return idx;
+}
+
+void FrostMolModel::ffnDense(int layer, const float* x, float* out) {
+    // FFN::Dense: SwiGLU (matches the training-side gate path).
+    const Layer& lw = layers_[(size_t)layer];
     const int nFfn = cfg_.nFfn;
     matvec(*lw.gateW, x, gate_.data(), nullptr);
     matvec(*lw.upW, x, up_.data(), nullptr);
@@ -646,8 +1041,11 @@ void FrostMolModel::denseFfn(const Layer& lw, const float* x, float* out) {
     matvec(*lw.downW, gate_.data(), out, nullptr);
 }
 
-void FrostMolModel::moeFfn(int layer, const float* x, float* out) {
-    Layer& lw = layers_[(size_t)layer];
+void FrostMolModel::ffnMoe(int layer, const float* x, float* out) {
+    // FFN::MoE: fine-grained top-k routing (softmax -> top-k -> renormalize)
+    // + shared experts + per-expert load statistics. Expert tensors are 3D
+    // [in, out, nExpert]; slices are addressed by block offset.
+    const Layer& lw = layers_[(size_t)layer];
     const int d = cfg_.nEmbd;
     const int nExp = cfg_.nExpert;
     const int k = cfg_.nExpertUsed;
@@ -683,18 +1081,97 @@ void FrostMolModel::moeFfn(int layer, const float* x, float* out) {
     for (int j = 0; j < k; j++) sumTop += routerScores_[(size_t)routerIdx_[(size_t)j]];
     const float inv = sumTop > 0.0 ? (float)(1.0 / sumTop) : 0.f;
 
-    for (int j = 0; j < k; j++) {
-        const int e = routerIdx_[(size_t)j];
-        const float wgt = routerScores_[(size_t)e] * inv;
-        // Expert tensors are 3D [in, out, nExpert]; each slice is one dense
-        // [out, in] matrix, so rowStart = e * out selects the expert block.
-        matvecAt(*lw.gateExpW, (size_t)e * (size_t)ffnE, ffnE, x, gate_.data(), nullptr);
-        matvecAt(*lw.upExpW, (size_t)e * (size_t)ffnE, ffnE, x, up_.data(), nullptr);
-        for (int i = 0; i < ffnE; i++) gate_[(size_t)i] = silu(gate_[(size_t)i]) * up_[(size_t)i];
-        matvecAt(*lw.downExpW, (size_t)e * (size_t)d, d, gate_.data(), downTmp_.data(), nullptr);
-        for (int i = 0; i < d; i++) out[i] += wgt * downTmp_[(size_t)i];
-        expertLoads_[(size_t)layer * (size_t)nExp + (size_t)e]++;
+    // P2 L1 expert cache: resolve (or fill) entries for the selected experts
+    // before the parallel stages; slots stay -1 when the cache is off or at
+    // capacity before eviction. Serial section, so no locking downstream.
+    moeCacheIdx_.assign((size_t)k, -1);
+    if (expertCacheCap_ > 0) {
+        for (int j = 0; j < k; j++) {
+            moeCacheIdx_[(size_t)j] = expertCacheFill(layer, routerIdx_[(size_t)j]);
+        }
     }
+    // P2 batched expert path (MUL_MAT_ID-style): instead of k x 3 sequential
+    // matvec calls, each projection stage runs as ONE fused parallel dispatch
+    // across all selected experts. Every row dot is computed exactly like
+    // matvecAt (same row bytes, same input), and the weighted accumulation
+    // keeps expert-ascending order, so results are bit-identical to the
+    // former per-expert loop.
+    // Stage 1: gate + up rows of all selected experts in one dispatch.
+    const int twoFfn = 2 * ffnE;
+    const size_t gateRowBytes = ggmlRowBytes(lw.gateExpW->type, (int)lw.gateExpW->dims[0]);
+    const size_t upRowBytes = ggmlRowBytes(lw.upExpW->type, (int)lw.upExpW->dims[0]);
+    const uint8_t* gateBase = gf_.tensorData(*lw.gateExpW);
+    const uint8_t* upBase = gf_.tensorData(*lw.upExpW);
+    const int inDim = (int)lw.gateExpW->dims[0];
+    pool_->parallelFor(k * twoFfn, [&](int b, int e) {
+        for (int r = b; r < e; r++) {
+            const int j = r / twoFfn;
+            const int rem = r - j * twoFfn;
+            const bool isUp = rem >= ffnE;
+            const int row = isUp ? rem - ffnE : rem;
+            const int expert = routerIdx_[(size_t)j];
+            const int ci = moeCacheIdx_[(size_t)j];
+            float val;
+            if (ci >= 0) {
+                // L1 hit: the expert is resident as fp32 rows (dequantized
+                // once at fill time); type-0 dot skips block decoding.
+                const ExpertCacheEntry& ce = expertCache_[(size_t)ci];
+                const float* src = (isUp ? ce.up : ce.gate).data() + (size_t)row * (size_t)inDim;
+                val = ggmlDotRow(0, reinterpret_cast<const uint8_t*>(src), x, inDim);
+            } else {
+                const uint8_t* base = isUp ? upBase : gateBase;
+                const size_t rowBytes = isUp ? upRowBytes : gateRowBytes;
+                const uint32_t type = isUp ? lw.upExpW->type : lw.gateExpW->type;
+                val = ggmlDotRow(type, base + ((size_t)expert * (size_t)ffnE + (size_t)row) * rowBytes, x, inDim);
+            }
+            if (isUp) {
+                moeUp_[(size_t)j * (size_t)ffnE + (size_t)row] = val;
+            } else {
+                moeGate_[(size_t)j * (size_t)ffnE + (size_t)row] = val;
+            }
+        }
+    });
+    // Stage 2: SwiGLU activation per selected expert.
+    pool_->parallelFor(k * ffnE, [&](int b, int e) {
+        for (int r = b; r < e; r++) {
+            moeAct_[(size_t)r] = silu(moeGate_[(size_t)r]) * moeUp_[(size_t)r];
+        }
+    });
+    // Stage 3: down projection rows of all selected experts in one dispatch
+    // (each row's dot matches the former matvecAt call bit-for-bit).
+    const size_t downRowBytes = ggmlRowBytes(lw.downExpW->type, (int)lw.downExpW->dims[0]);
+    const uint8_t* downBase = gf_.tensorData(*lw.downExpW);
+    const int downCols = (int)lw.downExpW->dims[0];
+    pool_->parallelFor(k * d, [&](int b, int e) {
+        for (int r = b; r < e; r++) {
+            const int j = r / d;
+            const int i = r - j * d;
+            const int expert = routerIdx_[(size_t)j];
+            const int ci = moeCacheIdx_[(size_t)j];
+            if (ci >= 0) {
+                // L1 hit: fp32 down row, same value sequence as dequantized
+                // block rows, F32 accumulation order.
+                const ExpertCacheEntry& ce = expertCache_[(size_t)ci];
+                const float* src = ce.down.data() + (size_t)i * (size_t)ffnE;
+                moeDown_[(size_t)r] = ggmlDotRow(0, reinterpret_cast<const uint8_t*>(src),
+                                                 moeAct_.data() + (size_t)j * (size_t)ffnE, ffnE);
+            } else {
+                moeDown_[(size_t)r] = ggmlDotRow(lw.downExpW->type,
+                                                 downBase + ((size_t)expert * (size_t)d + (size_t)i) * downRowBytes,
+                                                 moeAct_.data() + (size_t)j * (size_t)ffnE, downCols);
+            }
+        }
+    });
+    // Stage 4: weighted accumulation, expert-ascending order (identical FP
+    // order to the former per-expert loop).
+    for (int i = 0; i < d; i++) {
+        float acc = 0.f;
+        for (int j = 0; j < k; j++) {
+            acc += routerScores_[(size_t)routerIdx_[(size_t)j]] * inv * moeDown_[(size_t)j * (size_t)d + (size_t)i];
+        }
+        out[i] = acc;
+    }
+    for (int j = 0; j < k; j++) expertLoads_[(size_t)layer * (size_t)nExp + (size_t)routerIdx_[(size_t)j]]++;
     // Shared experts are always active and contribute with weight 1.0.
     for (int s = 0; s < cfg_.nExpertShared; s++) {
         matvecAt(*lw.gateSharedW, (size_t)s * (size_t)ffnE, ffnE, x, gate_.data(), nullptr);
@@ -705,7 +1182,10 @@ void FrostMolModel::moeFfn(int layer, const float* x, float* out) {
     }
 }
 
-void FrostMolModel::forwardBodyFrostMol(int tokenId, int pos) {
+void FrostMolModel::forwardBody(int tokenId, int pos) {
+    // Common shell (P0 §3.1): all frostmol / fimbulvetr differences live in
+    // the per-layer mixer and FFN implementations; this function has zero
+    // architecture branching and is bit-identical to the two former paths.
     if (pos < 0 || pos >= cfg_.nCtx) {
         throw std::runtime_error("上下文超限：pos=" + std::to_string(pos) + " nCtx=" + std::to_string(cfg_.nCtx));
     }
@@ -713,120 +1193,25 @@ void FrostMolModel::forwardBodyFrostMol(int tokenId, int pos) {
         throw std::runtime_error("tokenId 越界: " + std::to_string(tokenId));
     }
     const int nEmbd = cfg_.nEmbd;
-    const int hd = cfg_.headDim;
-    const int kvDim = cfg_.nHeadKv * hd;
 
     embedToken(tokenId);
     for (int l = 0; l < cfg_.nLayer; l++) {
         Layer& lw = layers_[(size_t)l];
         rmsnorm(h_.data(), x_.data(), lw.attnNorm.data(), nEmbd);
-        matvec(*lw.qW, h_.data(), q_.data(), lw.qB.empty() ? nullptr : lw.qB.data());
-        matvec(*lw.kW, h_.data(), k_.data(), lw.kB.empty() ? nullptr : lw.kB.data());
-        matvec(*lw.vW, h_.data(), v_.data(), lw.vB.empty() ? nullptr : lw.vB.data());
-
-        // Optional QK-Norm: per-head RMSNorm before RoPE (matches training).
-        if (!lw.qNorm.empty()) {
-            for (int h = 0; h < cfg_.nHead; h++) {
-                float* p = q_.data() + (size_t)h * (size_t)hd;
-                rmsnorm(p, p, lw.qNorm.data(), hd);
-            }
-        }
-        if (!lw.kNorm.empty()) {
-            for (int h = 0; h < cfg_.nHeadKv; h++) {
-                float* p = k_.data() + (size_t)h * (size_t)hd;
-                rmsnorm(p, p, lw.kNorm.data(), hd);
-            }
-        }
-        applyRopeAt(q_.data(), cfg_.nHead, hd, hd, pos);
-        applyRopeAt(k_.data(), cfg_.nHeadKv, hd, hd, pos);
-
-        float* row = cacheRow_.data();
-        std::memcpy(row, k_.data(), (size_t)kvDim * sizeof(float));
-        std::memcpy(row + kvDim, v_.data(), (size_t)kvDim * sizeof(float));
-        cacheWriteRow(l, slotOf(pos), row);
-
-        attentionFrostMol(l, pos);
-
+        (this->*lw.mixerFn)(l, pos);
         matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
         for (int i = 0; i < nEmbd; i++) x_[(size_t)i] += h_[(size_t)i];
 
         rmsnorm(h_.data(), x_.data(), lw.ffnNorm.data(), nEmbd);
-        denseFfn(lw, h_.data(), ffnOut_.data());
+        (this->*lw.ffnFn)(l, h_.data(), ffnOut_.data());
         for (int i = 0; i < nEmbd; i++) x_[(size_t)i] += ffnOut_[(size_t)i];
     }
     rmsnorm(h_.data(), x_.data(), outputNorm_.data(), nEmbd);
     nPast_ = pos + 1;
 }
 
-void FrostMolModel::forwardBodyFimbulvetr(int tokenId, int pos) {
-    if (pos < 0 || pos >= cfg_.nCtx) {
-        throw std::runtime_error("上下文超限：pos=" + std::to_string(pos) + " nCtx=" + std::to_string(cfg_.nCtx));
-    }
-    if (tokenId < 0 || tokenId >= cfg_.nVocab) {
-        throw std::runtime_error("tokenId 越界: " + std::to_string(tokenId));
-    }
-    const int d = cfg_.nEmbd;
-    const int hd = cfg_.headDim;
-    const int nHead = cfg_.nHead;
-    const int qkNope = hd - cfg_.ropeDim;
-    const int kOffV = nHead * qkNope + cfg_.ropeDim;
-
-    embedToken(tokenId);
-    for (int l = 0; l < cfg_.nLayer; l++) {
-        Layer& lw = layers_[(size_t)l];
-        rmsnorm(h_.data(), x_.data(), lw.attnNorm.data(), d);
-
-        // Query path: optionally compress through q_a + RMSNorm before q_b.
-        if (cfg_.qLoraRank > 0) {
-            matvec(*lw.qAW, h_.data(), qLat_.data(), nullptr);
-            rmsnorm(qLat_.data(), qLat_.data(), lw.qANorm.data(), cfg_.qLoraRank);
-            matvec(*lw.qBW, qLat_.data(), q_.data(), nullptr);
-        } else {
-            matvec(*lw.qW, h_.data(), q_.data(), nullptr);
-        }
-        // KV path: kv_a emits [c_kv (kvLoraRank) | k_pe (ropeDim)]; after the
-        // latent RMSNorm, kv_b expands c_kv into per-head [k_nope | v] blocks.
-        matvec(*lw.kvAW, h_.data(), k_.data(), nullptr);
-        rmsnorm(k_.data(), k_.data(), lw.kvANorm.data(), cfg_.kvLoraRank);
-        matvec(*lw.kvBW, k_.data(), v_.data(), nullptr);
-
-        applyRopeAt(q_.data() + qkNope, nHead, hd, cfg_.ropeDim, pos);
-        applyRopeAt(k_.data() + cfg_.kvLoraRank, 1, cfg_.ropeDim, cfg_.ropeDim, pos);
-
-        float* row = cacheRow_.data();
-        for (int h = 0; h < nHead; h++) {
-            const float* src = v_.data() + (size_t)h * (size_t)(qkNope + cfg_.vHeadDim);
-            std::memcpy(row + (size_t)h * (size_t)qkNope, src, (size_t)qkNope * sizeof(float));
-            std::memcpy(row + kOffV + (size_t)h * (size_t)cfg_.vHeadDim, src + qkNope,
-                        (size_t)cfg_.vHeadDim * sizeof(float));
-        }
-        std::memcpy(row + (size_t)nHead * (size_t)qkNope, k_.data() + cfg_.kvLoraRank,
-                    (size_t)cfg_.ropeDim * sizeof(float));
-        cacheWriteRow(l, slotOf(pos), row);
-
-        attentionFimbulvetr(l, pos);
-
-        matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
-        for (int i = 0; i < d; i++) x_[(size_t)i] += h_[(size_t)i];
-
-        rmsnorm(h_.data(), x_.data(), lw.ffnNorm.data(), d);
-        if (lw.moe) {
-            moeFfn(l, h_.data(), ffnOut_.data());
-        } else {
-            denseFfn(lw, h_.data(), ffnOut_.data());
-        }
-        for (int i = 0; i < d; i++) x_[(size_t)i] += ffnOut_[(size_t)i];
-    }
-    rmsnorm(h_.data(), x_.data(), outputNorm_.data(), d);
-    nPast_ = pos + 1;
-}
-
 const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
-    if (cfg_.arch == ModelArch::FrostMol) {
-        forwardBodyFrostMol(tokenId, pos);
-    } else {
-        forwardBodyFimbulvetr(tokenId, pos);
-    }
+    forwardBody(tokenId, pos);
     projectLogits();
     return logits_;
 }
@@ -841,12 +1226,283 @@ int FrostMolModel::prefill(const std::vector<int>& tokens, int startPos) {
                                  std::to_string(tokens.size()) + " > nCtx=" + std::to_string(cfg_.nCtx));
     }
     for (size_t i = 0; i + 1 < tokens.size(); i++) {
-        if (cfg_.arch == ModelArch::FrostMol) {
-            forwardBodyFrostMol(tokens[i], startPos + (int)i);
-        } else {
-            forwardBodyFimbulvetr(tokens[i], startPos + (int)i);
-        }
+        forwardBody(tokens[i], startPos + (int)i);
     }
     forward(tokens.back(), startPos + (int)tokens.size() - 1);
     return startPos + (int)tokens.size();
+}
+
+// ---- P4 speculative decoding: batched verification path ----
+
+void FrostMolModel::matvecBatchAt(const GgufTensor& w, size_t rowStart, int nRows, const float* X, float* Y,
+                                  int nBatch, const float* bias, int xStride) {
+    // Weight-stationary batched matvec: the quantized weight row is streamed
+    // from memory once and dotted against all nBatch activation vectors while
+    // it is still cache-resident. Every (row, token) pair runs the identical
+    // dot kernel as the per-token matvec, so results are bit-identical.
+    const int cols = (int)w.dims[0];
+    if (xStride < 0) xStride = cols;
+    const size_t rowBytes = ggmlRowBytes(w.type, cols);
+    const uint8_t* base = gf_.tensorData(w) + rowStart * rowBytes;
+    const uint32_t type = w.type;
+    pool_->parallelFor(nRows, [&](int b, int e) {
+        for (int r = b; r < e; r++) {
+            const uint8_t* row = base + (size_t)r * rowBytes;
+            for (int j = 0; j < nBatch; j++) {
+                float val = ggmlDotRow(type, row, X + (size_t)j * (size_t)xStride, cols);
+                if (bias) val += bias[r];
+                Y[(size_t)j * (size_t)nRows + (size_t)r] = val;
+            }
+        }
+    });
+}
+
+void FrostMolModel::matvecBatch(const GgufTensor& w, const float* X, float* Y, int nBatch) {
+    const int rows = (w.nDims >= 2) ? (int)w.dims[1] : 1;
+    matvecBatchAt(w, 0, rows, X, Y, nBatch, nullptr);
+}
+
+void FrostMolModel::ffnDenseBatch(int layer, const float* X, float* Y, int nBatch) {
+    // Batched dense SwiGLU: identical math to nBatch separate ffnDense calls,
+    // with the three projections running weight-stationary over the batch.
+    const Layer& lw = layers_[(size_t)layer];
+    const int nFfn = cfg_.nFfn;
+    bGate_.assign((size_t)nBatch * (size_t)nFfn, 0.f);
+    bUp_.assign((size_t)nBatch * (size_t)nFfn, 0.f);
+    matvecBatch(*lw.gateW, X, bGate_.data(), nBatch);
+    matvecBatch(*lw.upW, X, bUp_.data(), nBatch);
+    for (size_t i = 0; i < bGate_.size(); i++) {
+        bGate_[i] = silu(bGate_[i]) * bUp_[i];
+    }
+    matvecBatch(*lw.downW, bGate_.data(), Y, nBatch);
+}
+
+void FrostMolModel::specSnapshotGdn() {
+    // One slot per GDN layer (layer order); non-GDN layers contribute nothing.
+    specGdnSnap_.clear();
+    for (LayerState& st : kv_) {
+        if (!st.gdnState.empty()) specGdnSnap_.push_back(st.gdnState);
+    }
+}
+
+void FrostMolModel::specRestoreGdn() {
+    size_t i = 0;
+    for (LayerState& st : kv_) {
+        if (!st.gdnState.empty()) {
+            if (i < specGdnSnap_.size()) st.gdnState = specGdnSnap_[i++];
+            else std::fill(st.gdnState.begin(), st.gdnState.end(), 0.f);
+        }
+    }
+}
+
+int FrostMolModel::rewindTo(int past) {
+    // KV rows beyond `past` become stale but are never read before being
+    // overwritten: full-context caches address slot = pos (rewritten on the
+    // next forward of that position) and ring windows address pos % slots
+    // (attention at any position q only reads t <= q-1, all written after the
+    // rewind). GDN layers must be restored via specRestoreGdn() separately.
+    if (past < 0) past = 0;
+    if (past > nPast_) past = nPast_;
+    nPast_ = past;
+    return past;
+}
+
+int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, std::vector<float>& logitsFlat,
+                                std::vector<int>* argmaxOut) {
+    // Batched verification forward (P4): identical math to looping forward()
+    // per token (same kernels, same accumulation order), but every weight
+    // projection streams its weight rows once for the whole draft batch.
+    // MoE FFN and GDN mixer layers fall back to the per-token path inside the
+    // batch loop; the residual order matches forwardBody exactly.
+    const int k = (int)tokens.size();
+    if (k <= 0) return 0;
+    if (startPos < 0 || startPos + k > cfg_.nCtx) {
+        throw std::runtime_error("forwardBatch 超限: pos " + std::to_string(startPos) + " + " +
+                                 std::to_string(k) + " > nCtx=" + std::to_string(cfg_.nCtx));
+    }
+    const int d = cfg_.nEmbd;
+    const int V = cfg_.nVocab;
+    const size_t kk = (size_t)k;
+
+    // Residual stream starts from the dequantized token embeddings.
+    bX_.assign(kk * (size_t)d, 0.f);
+    bH_.assign(kk * (size_t)d, 0.f);
+    for (int t = 0; t < k; t++) {
+        if (tokens[(size_t)t] < 0 || tokens[(size_t)t] >= V) {
+            throw std::runtime_error("tokenId 越界: " + std::to_string(tokens[(size_t)t]));
+        }
+        const size_t rowBytes = ggmlRowBytes(embdW_->type, d);
+        ggmlDequantRow(embdW_->type, gf_.tensorData(*embdW_) + (size_t)tokens[(size_t)t] * rowBytes,
+                       bX_.data() + (size_t)t * (size_t)d, d);
+    }
+
+    for (int l = 0; l < cfg_.nLayer; l++) {
+        Layer& lw = layers_[(size_t)l];
+        if (lw.mixer == MixerKind::Gdn) {
+            // GDN layers keep the per-token shell (recurrent state update is
+            // inherently sequential); FFN runs per token as well.
+            for (int t = 0; t < k; t++) {
+                float* xt = bX_.data() + (size_t)t * (size_t)d;
+                rmsnorm(h_.data(), xt, lw.attnNorm.data(), d);
+                mixGdn(l, startPos + t);
+                matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
+                for (int i = 0; i < d; i++) xt[i] += h_[(size_t)i];
+                rmsnorm(h_.data(), xt, lw.ffnNorm.data(), d);
+                (this->*lw.ffnFn)(l, h_.data(), ffnOut_.data());
+                for (int i = 0; i < d; i++) xt[i] += ffnOut_[(size_t)i];
+            }
+            continue;
+        }
+
+        // Attention norm (batched): bH_ = attnNorm(bX_).
+        for (int t = 0; t < k; t++) {
+            rmsnorm(bH_.data() + (size_t)t * (size_t)d, bX_.data() + (size_t)t * (size_t)d, lw.attnNorm.data(), d);
+        }
+        const int qDim = cfg_.nHead * cfg_.headDim;
+        if (lw.mixer == MixerKind::FullGqa) {
+            const int kvDim = cfg_.nHeadKv * cfg_.headDim;
+            bQ_.assign(kk * (size_t)qDim, 0.f);
+            bK_.assign(kk * (size_t)kvDim, 0.f);
+            bV_.assign(kk * (size_t)kvDim, 0.f);
+            bAttn_.assign(kk * (size_t)qDim, 0.f);
+            matvecBatchAt(*lw.qW, 0, qDim, bH_.data(), bQ_.data(), k, lw.qB.empty() ? nullptr : lw.qB.data());
+            matvecBatchAt(*lw.kW, 0, kvDim, bH_.data(), bK_.data(), k, lw.kB.empty() ? nullptr : lw.kB.data());
+            matvecBatchAt(*lw.vW, 0, kvDim, bH_.data(), bV_.data(), k, lw.vB.empty() ? nullptr : lw.vB.data());
+            // Optional per-head QK-norm on the batched slices (same math as
+            // projectFullGqa).
+            if (!lw.qNorm.empty()) {
+                for (int t = 0; t < k; t++) {
+                    for (int h = 0; h < cfg_.nHead; h++) {
+                        float* p = bQ_.data() + (size_t)t * (size_t)qDim + (size_t)h * (size_t)cfg_.headDim;
+                        rmsnorm(p, p, lw.qNorm.data(), cfg_.headDim);
+                    }
+                }
+            }
+            if (!lw.kNorm.empty()) {
+                for (int t = 0; t < k; t++) {
+                    for (int h = 0; h < cfg_.nHeadKv; h++) {
+                        float* p = bK_.data() + (size_t)t * (size_t)kvDim + (size_t)h * (size_t)cfg_.headDim;
+                        rmsnorm(p, p, lw.kNorm.data(), cfg_.headDim);
+                    }
+                }
+            }
+            for (int t = 0; t < k; t++) {
+                attendFullGqa(l, startPos + t, bQ_.data() + (size_t)t * (size_t)qDim,
+                              bK_.data() + (size_t)t * (size_t)kvDim, bV_.data() + (size_t)t * (size_t)kvDim);
+                std::memcpy(bAttn_.data() + (size_t)t * (size_t)qDim, attnOut_.data(), (size_t)qDim * sizeof(float));
+            }
+            matvecBatch(*lw.oW, bAttn_.data(), bH_.data(), k);
+        } else { // MixerKind::Mla
+            const int qkNope = cfg_.headDim - cfg_.ropeDim;
+            const int vhd = cfg_.vHeadDim > 0 ? cfg_.vHeadDim : cfg_.headDim;
+            const int kvaRows = cfg_.kvLoraRank + cfg_.ropeDim;
+            const int kvbRows = cfg_.nHead * (qkNope + vhd);
+            const int attnDim = cfg_.nHead * vhd;
+            if (cfg_.qLoraRank > 0) {
+                bQLat_.assign(kk * (size_t)cfg_.qLoraRank, 0.f);
+                matvecBatch(*lw.qAW, bH_.data(), bQLat_.data(), k);
+                for (int t = 0; t < k; t++) {
+                    float* p = bQLat_.data() + (size_t)t * (size_t)cfg_.qLoraRank;
+                    rmsnorm(p, p, lw.qANorm.data(), cfg_.qLoraRank);
+                }
+                bQ_.assign(kk * (size_t)qDim, 0.f);
+                matvecBatch(*lw.qBW, bQLat_.data(), bQ_.data(), k);
+            } else {
+                bQ_.assign(kk * (size_t)qDim, 0.f);
+                matvecBatch(*lw.qW, bH_.data(), bQ_.data(), k);
+            }
+            bK_.assign(kk * (size_t)kvaRows, 0.f);
+            matvecBatch(*lw.kvAW, bH_.data(), bK_.data(), k);
+            for (int t = 0; t < k; t++) {
+                float* p = bK_.data() + (size_t)t * (size_t)kvaRows;
+                rmsnorm(p, p, lw.kvANorm.data(), cfg_.kvLoraRank);
+            }
+            bV_.assign(kk * (size_t)kvbRows, 0.f);
+            // kv_b consumes only the c_kv prefix of the kv_a output row, so
+            // the batched input stride is the full kvaRows (c_kv | k_pe).
+            matvecBatchAt(*lw.kvBW, 0, kvbRows, bK_.data(), bV_.data(), k, nullptr, kvaRows);
+            bAttn_.assign(kk * (size_t)attnDim, 0.f);
+            for (int t = 0; t < k; t++) {
+                attendMla(l, startPos + t, bQ_.data() + (size_t)t * (size_t)qDim,
+                          bK_.data() + (size_t)t * (size_t)kvaRows, bV_.data() + (size_t)t * (size_t)kvbRows);
+                std::memcpy(bAttn_.data() + (size_t)t * (size_t)attnDim, attnOut_.data(),
+                            (size_t)attnDim * sizeof(float));
+            }
+            matvecBatch(*lw.oW, bAttn_.data(), bH_.data(), k);
+        }
+        // oProj residual: x += o(attn) (matches the forwardBody shell).
+        for (int t = 0; t < k; t++) {
+            float* xt = bX_.data() + (size_t)t * (size_t)d;
+            const float* ht = bH_.data() + (size_t)t * (size_t)d;
+            for (int i = 0; i < d; i++) xt[i] += ht[i];
+        }
+
+        // FFN (batched dense; MoE per token) + residual.
+        if (lw.ffn == FfnKind::Dense) {
+            for (int t = 0; t < k; t++) {
+                rmsnorm(bH_.data() + (size_t)t * (size_t)d, bX_.data() + (size_t)t * (size_t)d, lw.ffnNorm.data(),
+                        d);
+            }
+            bF_.assign(kk * (size_t)d, 0.f);
+            ffnDenseBatch(l, bH_.data(), bF_.data(), k);
+            for (int t = 0; t < k; t++) {
+                float* xt = bX_.data() + (size_t)t * (size_t)d;
+                const float* ft = bF_.data() + (size_t)t * (size_t)d;
+                for (int i = 0; i < d; i++) xt[i] += ft[i];
+            }
+        } else {
+            for (int t = 0; t < k; t++) {
+                float* xt = bX_.data() + (size_t)t * (size_t)d;
+                rmsnorm(h_.data(), xt, lw.ffnNorm.data(), d);
+                (this->*lw.ffnFn)(l, h_.data(), ffnOut_.data());
+                for (int i = 0; i < d; i++) xt[i] += ffnOut_[(size_t)i];
+            }
+        }
+    }
+
+    // Final norm + batched lm_head for every draft position.
+    for (int t = 0; t < k; t++) {
+        rmsnorm(bH_.data() + (size_t)t * (size_t)d, bX_.data() + (size_t)t * (size_t)d, outputNorm_.data(), d);
+    }
+    logitsFlat.assign(kk * (size_t)V, 0.f);
+    matvecBatch(outputW_ ? *outputW_ : *embdW_, bH_.data(), logitsFlat.data(), k);
+    specLogits_ = logitsFlat;
+    if (argmaxOut) {
+        argmaxOut->assign((size_t)k, 0);
+        for (int t = 0; t < k; t++) {
+            const float* row = logitsFlat.data() + (size_t)t * (size_t)V;
+            int best = 0;
+            float bestVal = row[0];
+            for (int i = 1; i < V; i++) {
+                if (row[i] > bestVal) {
+                    bestVal = row[i];
+                    best = i;
+                }
+            }
+            (*argmaxOut)[(size_t)t] = best;
+        }
+    }
+    nPast_ = startPos + k;
+    return k;
+}
+
+void FrostMolModel::prefetchEmbeddingRows(const int* ids, int nIds) const {
+    // PLE-style prefetch of embedding rows (and untied lm_head rows) for the
+    // upcoming draft tokens; purely an OS paging hint.
+    if (!embdW_) return;
+    const int d = cfg_.nEmbd;
+    const size_t rowBytes = ggmlRowBytes(embdW_->type, d);
+    for (int i = 0; i < nIds; i++) {
+        const int id = ids[i];
+        if (id < 0 || id >= cfg_.nVocab) continue;
+        gf_.prefetchTensor(*embdW_, (size_t)id * rowBytes, rowBytes);
+    }
+    if (outputW_ && outputW_ != embdW_) {
+        const size_t outRowBytes = ggmlRowBytes(outputW_->type, d);
+        for (int i = 0; i < nIds; i++) {
+            const int id = ids[i];
+            if (id < 0 || id >= cfg_.nVocab) continue;
+            gf_.prefetchTensor(*outputW_, (size_t)id * outRowBytes, outRowBytes);
+        }
+    }
 }

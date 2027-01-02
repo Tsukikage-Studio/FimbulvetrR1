@@ -1,0 +1,22 @@
+{
+  // Point basedpyright/pyright at the project venv so third-party packages
+  // (tokenizers, numpy, ...) resolve to their bundled type stubs.
+  "venvPath": "FrostModel",
+  "venv": ".venv",
+  "include": [
+    "FrostModel",
+    "Fimbulvetr/bench"
+  ],
+  "reportImplicitRelativeImport": "none",
+  "reportAny": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownVariableType": "none",
+  "reportUnknownParameterType": "none",
+  "reportMissingParameterType": "none",
+  "reportUnusedCallResult": "none",
+  "reportUnannotatedClassAttribute": "none",
+  "reportImplicitStringConcatenation": "none",
+  "reportUntypedFunctionDecorator": "none",
+  "reportMissingTypeStubs": "none"
+}
