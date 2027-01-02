@@ -121,6 +121,23 @@ fimbulvetr.exe -m <model.gguf> --ids 1,2,3,4 --dump-logits
 | `--dump-logits` | Print last-position logits (use with `--ids` for parity) | off |
 | `--selftest` | SIMD vs scalar kernel numerical comparison | off |
 
+## Usage (OpenAI-compatible server, roadmap stage 2)
+
+```bash
+cmake --build build --config Release --target fimbulvetr_shared   # emits fimbulvetr.dll
+python server/server.py --dll build/Release/fimbulvetr.dll \
+    --model export/frostmol-110m-sft-q8_0.gguf --sessions 8 --port 8080
+# Requires Python 3.9+, stdlib only + numpy (faster sampling; optional)
+
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+    -d '{"messages":[{"role":"user","content":"hello"}],"max_tokens":128,"temperature":0.7,"stream":false}'
+```
+
+- Endpoints: `POST /v1/chat/completions` (ChatML template, `stream:true` = SSE), `POST /v1/completions` (raw prompt), `GET /v1/models`, `GET /health` (active sessions + throughput stats).
+- Concurrency model: a single scheduler thread owns the engine — queued requests are prefilled into free slots, active sessions step together via `fvBatchStep` (the stage-1 entry point); HTTP threads only queue and wait on per-job output queues (ctypes releases the GIL inside C calls).
+- Sampling: greedy (`temperature:0`) + temperature/top-k/top-p (inverse-CDF with per-request `seed` reproducibility); greedy determinism across requests verified.
+- `--sessions` is the P5 batch width; requests violating `prompt + max_tokens <= ctx` return 400.
+
 ## Usage (C ABI, host embedding)
 
 ```c
@@ -164,6 +181,7 @@ Batch and prefix-reuse entry points (same ABI):
 - `int fvTokenId(ctx, token)` / `int fvIsSpecialId(ctx, id)` / `int fvRawToken(ctx, id, buf, cap)`: vocabulary queries (token string -> id, special-token check, raw vocabulary string; `fvRawToken` follows the `fvDecode` convention: empty result returns 0, non-empty with a short buffer returns the negative required size).
 - `int fvKernelSelfTest(&simd, &maxErr)`: SIMD vs scalar kernel self-test (no model needed; `--selftest` calls it; tolerance `maxAbsDiff < 2e-3`, always 0 on scalar-only hosts).
 - Environment switches: `FIMBULVETR_KV_FP16=1` enables fp16 KV cache (roughly halves cache traffic); `FIMBULVETR_KV_Q4=1` enables Q4_0 block-quantized KV cache (halves fp16 storage, see below); `FIMBULVETR_KV_WINDOW=N` enables sliding-window attention over the last N tokens (ring buffer); query the active settings via `fvKvFp16` / `fvKvQ4` / `fvKvWindow`.
+- Multi-session batch decode (concurrency): `fvSetSessions(ctx, N)` allocates N independent sessions (each with its own KV cache / locked prefix / position counter), `fvSelectSession(ctx, i)` retargets the single-session API above, `fvSessionPast(ctx, i)` queries any session's position; `fvBatchStep(ctx, sessionIdx, tokenIds, startPos, nB, outLogits, outArgmax)` steps one token per session through a SINGLE weight pass (bit-identical to sequential per-session `fvForward` calls) — the key entry point for concurrent throughput. Use `--batch-bench N` to measure batched vs sequential tok/s.
 
 ## Correctness Notes
 

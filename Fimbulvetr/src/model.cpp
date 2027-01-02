@@ -86,7 +86,8 @@ void FrostMolModel::load(const std::string& ggufPath, int nThreads, int maxCtx) 
         loadFimbulvetr(maxCtx);
     }
 
-    allocLayerStates();
+    states_.assign(1, ModelState{});
+    allocLayerStateArray(states_[0].kv);
     allocScratch();
     buildRopeTables();
     expertLoads_.assign((size_t)cfg_.nLayer * (size_t)cfg_.nExpert, 0);
@@ -382,16 +383,16 @@ void FrostMolModel::loadFimbulvetr(int maxCtx) {
     readLayerWindows(arch);
 }
 
-void FrostMolModel::allocLayerStates() {
+void FrostMolModel::allocLayerStateArray(std::vector<LayerState>& kv) {
     if (cfg_.kvWindow >= cfg_.nCtx) cfg_.kvWindow = 0;
-    kv_.assign((size_t)cfg_.nLayer, LayerState{});
+    kv.assign((size_t)cfg_.nLayer, LayerState{});
     const size_t rowLen = (size_t)cfg_.kvRowLen;
     // Q4_0 rows are padded up to whole 32-value blocks; the pad tail is
     // quantized/dequantized as exact zeros and never read by attention.
     const size_t q4RowBlocks = (rowLen + 31) / 32;
     int minSlots = cfg_.nCtx;
     for (int l = 0; l < cfg_.nLayer; l++) {
-        LayerState& st = kv_[(size_t)l];
+        LayerState& st = kv[(size_t)l];
         // GDN layers (P3) carry a recurrent matrix state instead of KV rows:
         // no token slots, and they are excluded from the prefix-fit minimum.
         if (layers_[(size_t)l].mixer == MixerKind::Gdn) {
@@ -487,9 +488,10 @@ void FrostMolModel::buildRopeTables() {
 }
 
 void FrostMolModel::clearPrefix() {
-    prefixLen_ = 0;
-    prefixLogits_.clear();
-    for (LayerState& st : kv_) {
+    ModelState& sess = states_[active_];
+    sess.prefixLen = 0;
+    sess.prefixLogits.clear();
+    for (LayerState& st : sess.kv) {
         st.snap32.clear();
         st.snap16.clear();
         st.snap8.clear();
@@ -499,6 +501,7 @@ void FrostMolModel::clearPrefix() {
 }
 
 int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
+    ModelState& sess = states_[active_];
     clearPrefix();
     if (tokens.empty()) return 0;
     if ((int)tokens.size() > cfg_.nCtx) {
@@ -512,21 +515,21 @@ int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
         throw std::runtime_error("prefix 长度超过 KV 缓存容量");
     }
     prefill(tokens, 0);
-    prefixLen_ = (int)tokens.size();
-    prefixLogits_ = logits_;
+    sess.prefixLen = (int)tokens.size();
+    sess.prefixLogits = logits_;
     const int rowLen = cfg_.kvRowLen;
-    const size_t copyFloats = (size_t)prefixLen_ * (size_t)rowLen;
+    const size_t copyFloats = (size_t)sess.prefixLen * (size_t)rowLen;
     // LayerState::snapshot: each layer keeps only the prefix-covered span of
     // its KV rows. GDN layers snapshot their whole recurrent state instead
     // (the delta-rule state is position-independent).
-    for (LayerState& st : kv_) {
+    for (LayerState& st : sess.kv) {
         if (!st.gdnState.empty()) {
             st.gdnSnap = st.gdnState;
             continue;
         }
         if (cfg_.kvQ4) {
             st.snap4.assign(st.rows4.begin(),
-                            st.rows4.begin() + (std::ptrdiff_t)((size_t)prefixLen_ * ((cfg_.kvRowLen + 31) / 32) * 18));
+                            st.rows4.begin() + (std::ptrdiff_t)((size_t)sess.prefixLen * ((cfg_.kvRowLen + 31) / 32) * 18));
         } else if (cfg_.kvFp8) {
             st.snap8.assign(st.rows8.begin(), st.rows8.begin() + (std::ptrdiff_t)copyFloats);
         } else if (cfg_.kvFp16) {
@@ -535,14 +538,15 @@ int FrostMolModel::setPrefix(const std::vector<int>& tokens) {
             st.snap32.assign(st.rows32.begin(), st.rows32.begin() + (std::ptrdiff_t)copyFloats);
         }
     }
-    return prefixLen_;
+    return sess.prefixLen;
 }
 
 void FrostMolModel::reset() {
-    if (prefixLen_ > 0 && prefixLen_ <= cfg_.kvSlots) {
+    ModelState& sess = states_[active_];
+    if (sess.prefixLen > 0 && sess.prefixLen <= cfg_.kvSlots) {
         // LayerState::restore: zero the active storage and rewind to the
         // prefix snapshot (no re-prefill).
-        for (LayerState& st : kv_) {
+        for (LayerState& st : sess.kv) {
             if (!st.gdnSnap.empty()) {
                 std::copy(st.gdnSnap.begin(), st.gdnSnap.end(), st.gdnState.begin());
                 continue;
@@ -561,11 +565,11 @@ void FrostMolModel::reset() {
                 std::copy(st.snap32.begin(), st.snap32.end(), st.rows32.begin());
             }
         }
-        nPast_ = prefixLen_;
-        if ((int)prefixLogits_.size() == cfg_.nVocab) logits_ = prefixLogits_;
+        sess.nPast = sess.prefixLen;
+        if ((int)sess.prefixLogits.size() == cfg_.nVocab) logits_ = sess.prefixLogits;
     } else {
-        for (LayerState& st : kv_) st.clearRows();
-        nPast_ = 0;
+        for (LayerState& st : sess.kv) st.clearRows();
+        sess.nPast = 0;
     }
     clearExpertStats();
 }
@@ -574,16 +578,14 @@ void FrostMolModel::clearExpertStats() {
     std::fill(expertLoads_.begin(), expertLoads_.end(), (uint64_t)0);
 }
 
-int FrostMolModel::slotOf(int layer, int pos) const {
+int FrostMolModel::slotOf(const LayerState& st, int pos) const {
     // Sliding window uses a ring buffer per layer: slot = pos % slots keeps
     // the last `window` positions resident with O(1) writes and no row shift.
-    const LayerState& st = kv_[(size_t)layer];
     return st.window > 0 ? (pos % st.slots) : pos;
 }
 
-void FrostMolModel::cacheWriteRow(int layer, int slot, const float* row) {
+void FrostMolModel::cacheWriteRow(LayerState& st, int slot, const float* row) {
     const int rowLen = cfg_.kvRowLen;
-    LayerState& st = kv_[(size_t)layer];
     if (cfg_.kvQ4) {
         // Whole 32-value blocks quantized straight from the row; a partial
         // tail block is padded with zeros so the block stays exact-0 on read.
@@ -696,12 +698,13 @@ void FrostMolModel::projectFullGqa(int layer) {
     }
 }
 
-void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float* v) {
+void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float* v, LayerState* kvArr) {
     // TokenMixer::FullGqa attention stage (P4 split): rotate-half RoPE -> KV
     // row write -> GQA attention. Input q/k/v point at one token's slices
     // (per-token path passes q_/k_/v_; the batched path passes slots of the
     // batched scratch); output goes to attnOut_ (oProj and residual are the
-    // shell's job).
+    // shell's job). kvArr points at the OWNING session's per-layer states so
+    // the multi-session batch path targets the right cache.
     const int nHead = cfg_.nHead;
     const int nHeadKv = cfg_.nHeadKv;
     const int hd = cfg_.headDim;
@@ -709,7 +712,7 @@ void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float*
     const int nRep = nHead / nHeadKv;
     const int rowLen = cfg_.kvRowLen;
     const float scale = 1.0f / sqrtf((float)hd);
-    const LayerState& kst = kv_[(size_t)layer];
+    const LayerState& kst = kvArr[layer];
     const int windowStart = kst.window > 0 ? std::max(0, pos - kst.window + 1) : 0;
     const int nTok = pos - windowStart + 1;
 
@@ -719,7 +722,7 @@ void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float*
     float* row = cacheRow_.data();
     std::memcpy(row, k, (size_t)kvDim * sizeof(float));
     std::memcpy(row + kvDim, v, (size_t)kvDim * sizeof(float));
-    cacheWriteRow(layer, slotOf(layer, pos), row);
+    cacheWriteRow(kvArr[layer], slotOf(kvArr[layer], pos), row);
 
     // In Q4/fp16/fp8 KV mode decode the window rows once into a scratch buffer
     // so the attention inner loops stay the same float kernels as the fp32 path.
@@ -729,33 +732,33 @@ void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float*
     const size_t q4Stride = ((size_t)rowLen + 31) / 32 * 32;
     if (cfg_.kvQ4) {
         decoded.resize((size_t)nTok * q4Stride);
-        const uint8_t* src = kv_[(size_t)layer].rows4.data();
+        const uint8_t* src = kvArr[layer].rows4.data();
         for (int i = 0; i < nTok; i++) {
-            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
+            const uint8_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
             ggmlDequantRow(2, srow, decoded.data() + (size_t)i * q4Stride, (int)q4Stride);
         }
     } else if (cfg_.kvFp8) {
         decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint8_t* src = kv_[(size_t)layer].rows8.data();
+        const uint8_t* src = kvArr[layer].rows8.data();
         for (int i = 0; i < nTok; i++) {
-            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            const uint8_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = e4m3ToFp32(srow[j]);
         }
     } else if (cfg_.kvFp16) {
         decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint16_t* src = kv_[(size_t)layer].rows16.data();
+        const uint16_t* src = kvArr[layer].rows16.data();
         for (int i = 0; i < nTok; i++) {
-            const uint16_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            const uint16_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = fp16ToFp32(srow[j]);
         }
     }
-    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kv_[(size_t)layer].rows32.data();
+    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kvArr[layer].rows32.data();
     auto rowAt = [&](int t) -> const float* {
         if (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16)
             return decoded.data() + (size_t)(t - windowStart) * (cfg_.kvQ4 ? q4Stride : (size_t)rowLen);
-        return f32Base + (size_t)slotOf(layer, t) * (size_t)rowLen;
+        return f32Base + (size_t)slotOf(kvArr[layer], t) * (size_t)rowLen;
     };
 
     // Parallelize over query heads: each head's QK^T / softmax / weighted-sum is
@@ -791,12 +794,12 @@ void FrostMolModel::attendFullGqa(int layer, int pos, float* q, float* k, float*
     });
 }
 
-void FrostMolModel::mixFullGqa(int layer, int pos) {
+void FrostMolModel::mixFullGqa(int layer, int pos, ModelState& sess) {
     projectFullGqa(layer);
-    attendFullGqa(layer, pos, q_.data(), k_.data(), v_.data());
+    attendFullGqa(layer, pos, q_.data(), k_.data(), v_.data(), sess.kv.data());
 }
 
-void FrostMolModel::mixGdn(int layer, int pos) {
+void FrostMolModel::mixGdn(int layer, int pos, ModelState& sess) {
     // TokenMixer::Gdn (P3): Gated DeltaNet linear attention. Per head, the
     // recurrent matrix S [dk x dv] is updated with the gated delta rule
     //   S <- g * S + beta * k (v - S^T k)^T
@@ -818,7 +821,7 @@ void FrostMolModel::mixGdn(int layer, int pos) {
         gdnBeta_[(size_t)h] = 1.0f / (1.0f + expf(-gdnBeta_[(size_t)h]));   // delta-rule learning rate
     }
 
-    float* S = kv_[(size_t)layer].gdnState.data();
+    float* S = sess.kv[(size_t)layer].gdnState.data();
     const float* k = gdnKv_.data();
     const float* v = gdnKv_.data() + (size_t)nHead * (size_t)hd;
     // Heads are independent (each owns its own S slice), so the state update
@@ -877,10 +880,11 @@ void FrostMolModel::projectMla(int layer) {
     matvec(*lw.kvBW, k_.data(), v_.data(), nullptr);
 }
 
-void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) {
+void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v, LayerState* kvArr) {
     // TokenMixer::Mla attention stage (P4 split): partial RoPE (q rope segment
     // + shared k_pe) -> MLA-layout KV row write -> attention. q/k/v point at
-    // one token's slices; output goes to attnOut_.
+    // one token's slices; output goes to attnOut_. kvArr points at the OWNING
+    // session's per-layer states (P5 multi-session batch path).
     const int nHead = cfg_.nHead;
     const int hd = cfg_.headDim;
     const int ropeDim = cfg_.ropeDim;
@@ -890,7 +894,7 @@ void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) 
     const int kPeOff = nHead * qkNope;
     const int vOff = kPeOff + ropeDim;
     const float scale = 1.0f / sqrtf((float)hd);
-    const LayerState& kst = kv_[(size_t)layer];
+    const LayerState& kst = kvArr[layer];
     const int windowStart = kst.window > 0 ? std::max(0, pos - kst.window + 1) : 0;
     const int nTok = pos - windowStart + 1;
 
@@ -905,7 +909,7 @@ void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) 
         std::memcpy(row + (size_t)kOffV + (size_t)h * (size_t)vhd, src + qkNope, (size_t)vhd * sizeof(float));
     }
     std::memcpy(row + (size_t)kPeOff, k + cfg_.kvLoraRank, (size_t)ropeDim * sizeof(float));
-    cacheWriteRow(layer, slotOf(layer, pos), row);
+    cacheWriteRow(kvArr[layer], slotOf(kvArr[layer], pos), row);
 
     std::vector<float> decoded;
     // Q4 rows decode into the block-padded width (stride 32-aligned); the pad
@@ -913,33 +917,33 @@ void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) 
     const size_t q4Stride = ((size_t)rowLen + 31) / 32 * 32;
     if (cfg_.kvQ4) {
         decoded.resize((size_t)nTok * q4Stride);
-        const uint8_t* src = kv_[(size_t)layer].rows4.data();
+        const uint8_t* src = kvArr[layer].rows4.data();
         for (int i = 0; i < nTok; i++) {
-            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
+            const uint8_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (((size_t)rowLen + 31) / 32 * 18);
             ggmlDequantRow(2, srow, decoded.data() + (size_t)i * q4Stride, (int)q4Stride);
         }
     } else if (cfg_.kvFp8) {
         decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint8_t* src = kv_[(size_t)layer].rows8.data();
+        const uint8_t* src = kvArr[layer].rows8.data();
         for (int i = 0; i < nTok; i++) {
-            const uint8_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            const uint8_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = e4m3ToFp32(srow[j]);
         }
     } else if (cfg_.kvFp16) {
         decoded.resize((size_t)nTok * (size_t)rowLen);
-        const uint16_t* src = kv_[(size_t)layer].rows16.data();
+        const uint16_t* src = kvArr[layer].rows16.data();
         for (int i = 0; i < nTok; i++) {
-            const uint16_t* srow = src + (size_t)slotOf(layer, windowStart + i) * (size_t)rowLen;
+            const uint16_t* srow = src + (size_t)slotOf(kvArr[layer], windowStart + i) * (size_t)rowLen;
             float* drow = decoded.data() + (size_t)i * (size_t)rowLen;
             for (int j = 0; j < rowLen; j++) drow[j] = fp16ToFp32(srow[j]);
         }
     }
-    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kv_[(size_t)layer].rows32.data();
+    const float* f32Base = (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16) ? nullptr : kvArr[layer].rows32.data();
     auto rowAt = [&](int t) -> const float* {
         if (cfg_.kvQ4 || cfg_.kvFp8 || cfg_.kvFp16)
             return decoded.data() + (size_t)(t - windowStart) * (cfg_.kvQ4 ? q4Stride : (size_t)rowLen);
-        return f32Base + (size_t)slotOf(layer, t) * (size_t)rowLen;
+        return f32Base + (size_t)slotOf(kvArr[layer], t) * (size_t)rowLen;
     };
 
     pool_->parallelFor(nHead, [&](int b, int e) {
@@ -975,9 +979,9 @@ void FrostMolModel::attendMla(int layer, int pos, float* q, float* k, float* v) 
     });
 }
 
-void FrostMolModel::mixMla(int layer, int pos) {
+void FrostMolModel::mixMla(int layer, int pos, ModelState& sess) {
     projectMla(layer);
-    attendMla(layer, pos, q_.data(), k_.data(), v_.data());
+    attendMla(layer, pos, q_.data(), k_.data(), v_.data(), sess.kv.data());
 }
 
 int FrostMolModel::expertCacheFind(int layer, int expert) const {
@@ -1182,7 +1186,7 @@ void FrostMolModel::ffnMoe(int layer, const float* x, float* out) {
     }
 }
 
-void FrostMolModel::forwardBody(int tokenId, int pos) {
+void FrostMolModel::forwardBody(int tokenId, int pos, ModelState& sess) {
     // Common shell (P0 §3.1): all frostmol / fimbulvetr differences live in
     // the per-layer mixer and FFN implementations; this function has zero
     // architecture branching and is bit-identical to the two former paths.
@@ -1198,7 +1202,7 @@ void FrostMolModel::forwardBody(int tokenId, int pos) {
     for (int l = 0; l < cfg_.nLayer; l++) {
         Layer& lw = layers_[(size_t)l];
         rmsnorm(h_.data(), x_.data(), lw.attnNorm.data(), nEmbd);
-        (this->*lw.mixerFn)(l, pos);
+        (this->*lw.mixerFn)(l, pos, sess);
         matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
         for (int i = 0; i < nEmbd; i++) x_[(size_t)i] += h_[(size_t)i];
 
@@ -1207,11 +1211,11 @@ void FrostMolModel::forwardBody(int tokenId, int pos) {
         for (int i = 0; i < nEmbd; i++) x_[(size_t)i] += ffnOut_[(size_t)i];
     }
     rmsnorm(h_.data(), x_.data(), outputNorm_.data(), nEmbd);
-    nPast_ = pos + 1;
+    sess.nPast = pos + 1;
 }
 
 const std::vector<float>& FrostMolModel::forward(int tokenId, int pos) {
-    forwardBody(tokenId, pos);
+    forwardBody(tokenId, pos, states_[active_]);
     projectLogits();
     return logits_;
 }
@@ -1225,8 +1229,9 @@ int FrostMolModel::prefill(const std::vector<int>& tokens, int startPos) {
         throw std::runtime_error("prefill 超限: pos " + std::to_string(startPos) + " + " +
                                  std::to_string(tokens.size()) + " > nCtx=" + std::to_string(cfg_.nCtx));
     }
+    ModelState& sess = states_[active_];
     for (size_t i = 0; i + 1 < tokens.size(); i++) {
-        forwardBody(tokens[i], startPos + (int)i);
+        forwardBody(tokens[i], startPos + (int)i, sess);
     }
     forward(tokens.back(), startPos + (int)tokens.size() - 1);
     return startPos + (int)tokens.size();
@@ -1280,14 +1285,14 @@ void FrostMolModel::ffnDenseBatch(int layer, const float* X, float* Y, int nBatc
 void FrostMolModel::specSnapshotGdn() {
     // One slot per GDN layer (layer order); non-GDN layers contribute nothing.
     specGdnSnap_.clear();
-    for (LayerState& st : kv_) {
+    for (LayerState& st : states_[active_].kv) {
         if (!st.gdnState.empty()) specGdnSnap_.push_back(st.gdnState);
     }
 }
 
 void FrostMolModel::specRestoreGdn() {
     size_t i = 0;
-    for (LayerState& st : kv_) {
+    for (LayerState& st : states_[active_].kv) {
         if (!st.gdnState.empty()) {
             if (i < specGdnSnap_.size()) st.gdnState = specGdnSnap_[i++];
             else std::fill(st.gdnState.begin(), st.gdnState.end(), 0.f);
@@ -1301,24 +1306,68 @@ int FrostMolModel::rewindTo(int past) {
     // next forward of that position) and ring windows address pos % slots
     // (attention at any position q only reads t <= q-1, all written after the
     // rewind). GDN layers must be restored via specRestoreGdn() separately.
+    ModelState& sess = states_[active_];
     if (past < 0) past = 0;
-    if (past > nPast_) past = nPast_;
-    nPast_ = past;
+    if (past > sess.nPast) past = sess.nPast;
+    sess.nPast = past;
     return past;
 }
 
 int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, std::vector<float>& logitsFlat,
                                 std::vector<int>* argmaxOut) {
-    // Batched verification forward (P4): identical math to looping forward()
-    // per token (same kernels, same accumulation order), but every weight
-    // projection streams its weight rows once for the whole draft batch.
+    // Single-session convenience (P4 speculative protocol): every draft token
+    // belongs to the active session at contiguous positions.
+    const int k = (int)tokens.size();
+    std::vector<int> idx((size_t)std::max(k, 0), active_);
+    std::vector<int> pos((size_t)std::max(k, 0));
+    for (int t = 0; t < k; t++) pos[(size_t)t] = startPos + t;
+    return forwardBatchSessions(idx.data(), tokens.data(), pos.data(), k, logitsFlat, argmaxOut);
+}
+
+int FrostMolModel::allocSessions(int n) {
+    // Grow the session array (P5). Existing sessions keep their state; new
+    // ones start empty. The active index is clamped back into range when the
+    // array shrinks.
+    if (n < 1) n = 1;
+    const size_t oldCount = states_.size();
+    states_.resize((size_t)n);
+    for (size_t i = oldCount; i < states_.size(); i++) allocLayerStateArray(states_[i].kv);
+    if (active_ >= (int)states_.size()) active_ = 0;
+    return (int)states_.size();
+}
+
+int FrostMolModel::selectSession(int idx) {
+    if (idx < 0 || idx >= (int)states_.size()) return -1;
+    active_ = idx;
+    return 0;
+}
+
+int FrostMolModel::sessionPast(int idx) const {
+    if (idx < 0 || idx >= (int)states_.size()) return -1;
+    return states_[(size_t)idx].nPast;
+}
+
+int FrostMolModel::forwardBatchSessions(const int* sessionIdx, const int* tokenIds, const int* startPos, int nB,
+                                        std::vector<float>& logitsFlat, std::vector<int>* argmaxOut) {
+    // Batched verification forward (P4) generalized to independent sessions
+    // (P5): identical math to looping forward() per token (same kernels, same
+    // accumulation order), but every weight projection streams its weight
+    // rows once for the whole batch. Because the attention/cache stage runs
+    // per token against its own session storage and earlier tokens' rows are
+    // already written when later tokens attend, the result is bit-identical
+    // to nB sequential forward() calls on the same starting states.
     // MoE FFN and GDN mixer layers fall back to the per-token path inside the
     // batch loop; the residual order matches forwardBody exactly.
-    const int k = (int)tokens.size();
+    const int k = nB;
     if (k <= 0) return 0;
-    if (startPos < 0 || startPos + k > cfg_.nCtx) {
-        throw std::runtime_error("forwardBatch 超限: pos " + std::to_string(startPos) + " + " +
-                                 std::to_string(k) + " > nCtx=" + std::to_string(cfg_.nCtx));
+    for (int t = 0; t < k; t++) {
+        if (sessionIdx[t] < 0 || sessionIdx[t] >= (int)states_.size()) {
+            throw std::runtime_error("sessionIdx 越界: " + std::to_string(sessionIdx[t]));
+        }
+        if (startPos[t] < 0 || startPos[t] >= cfg_.nCtx) {
+            throw std::runtime_error("forwardBatchSessions 上下文超限: pos=" + std::to_string(startPos[t]) +
+                                     " nCtx=" + std::to_string(cfg_.nCtx));
+        }
     }
     const int d = cfg_.nEmbd;
     const int V = cfg_.nVocab;
@@ -1328,11 +1377,11 @@ int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, st
     bX_.assign(kk * (size_t)d, 0.f);
     bH_.assign(kk * (size_t)d, 0.f);
     for (int t = 0; t < k; t++) {
-        if (tokens[(size_t)t] < 0 || tokens[(size_t)t] >= V) {
-            throw std::runtime_error("tokenId 越界: " + std::to_string(tokens[(size_t)t]));
+        if (tokenIds[t] < 0 || tokenIds[t] >= V) {
+            throw std::runtime_error("tokenId 越界: " + std::to_string(tokenIds[t]));
         }
         const size_t rowBytes = ggmlRowBytes(embdW_->type, d);
-        ggmlDequantRow(embdW_->type, gf_.tensorData(*embdW_) + (size_t)tokens[(size_t)t] * rowBytes,
+        ggmlDequantRow(embdW_->type, gf_.tensorData(*embdW_) + (size_t)tokenIds[t] * rowBytes,
                        bX_.data() + (size_t)t * (size_t)d, d);
     }
 
@@ -1344,7 +1393,7 @@ int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, st
             for (int t = 0; t < k; t++) {
                 float* xt = bX_.data() + (size_t)t * (size_t)d;
                 rmsnorm(h_.data(), xt, lw.attnNorm.data(), d);
-                mixGdn(l, startPos + t);
+                mixGdn(l, startPos[t], states_[sessionIdx[t]]);
                 matvec(*lw.oW, attnOut_.data(), h_.data(), nullptr);
                 for (int i = 0; i < d; i++) xt[i] += h_[(size_t)i];
                 rmsnorm(h_.data(), xt, lw.ffnNorm.data(), d);
@@ -1387,8 +1436,9 @@ int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, st
                 }
             }
             for (int t = 0; t < k; t++) {
-                attendFullGqa(l, startPos + t, bQ_.data() + (size_t)t * (size_t)qDim,
-                              bK_.data() + (size_t)t * (size_t)kvDim, bV_.data() + (size_t)t * (size_t)kvDim);
+                attendFullGqa(l, startPos[t], bQ_.data() + (size_t)t * (size_t)qDim,
+                              bK_.data() + (size_t)t * (size_t)kvDim, bV_.data() + (size_t)t * (size_t)kvDim,
+                              states_[sessionIdx[t]].kv.data());
                 std::memcpy(bAttn_.data() + (size_t)t * (size_t)qDim, attnOut_.data(), (size_t)qDim * sizeof(float));
             }
             matvecBatch(*lw.oW, bAttn_.data(), bH_.data(), k);
@@ -1423,8 +1473,9 @@ int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, st
             matvecBatchAt(*lw.kvBW, 0, kvbRows, bK_.data(), bV_.data(), k, nullptr, kvaRows);
             bAttn_.assign(kk * (size_t)attnDim, 0.f);
             for (int t = 0; t < k; t++) {
-                attendMla(l, startPos + t, bQ_.data() + (size_t)t * (size_t)qDim,
-                          bK_.data() + (size_t)t * (size_t)kvaRows, bV_.data() + (size_t)t * (size_t)kvbRows);
+                attendMla(l, startPos[t], bQ_.data() + (size_t)t * (size_t)qDim,
+                          bK_.data() + (size_t)t * (size_t)kvaRows, bV_.data() + (size_t)t * (size_t)kvbRows,
+                          states_[sessionIdx[t]].kv.data());
                 std::memcpy(bAttn_.data() + (size_t)t * (size_t)attnDim, attnOut_.data(),
                             (size_t)attnDim * sizeof(float));
             }
@@ -1482,7 +1533,11 @@ int FrostMolModel::forwardBatch(const std::vector<int>& tokens, int startPos, st
             (*argmaxOut)[(size_t)t] = best;
         }
     }
-    nPast_ = startPos + k;
+    // Per-session position update: each stepped session advanced by exactly
+    // one token (sessions absent from the batch keep their state untouched).
+    for (int t = 0; t < k; t++) {
+        states_[(size_t)sessionIdx[t]].nPast = startPos[t] + 1;
+    }
     return k;
 }
 

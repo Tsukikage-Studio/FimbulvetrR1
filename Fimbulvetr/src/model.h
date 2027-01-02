@@ -105,6 +105,19 @@ struct LayerState {
     }
 };
 
+// Per-session mutable state (P5 multi-session batch decode): everything that
+// used to be model-global KV bookkeeping. The model owns one ModelState per
+// concurrent session; the legacy single-session API operates on the ACTIVE
+// session (index 0 by default). forwardBatchSessions() steps several sessions
+// in one weight pass while each session keeps its own KV cache, prefix
+// snapshot and position counter.
+struct ModelState {
+    std::vector<LayerState> kv; // per-layer KV/GDN storage of this session
+    int nPast = 0;              // token positions processed into the KV cache
+    std::vector<float> prefixLogits; // locked-prefix logits snapshot
+    int prefixLen = 0;               // locked-prefix token count (0 = none)
+};
+
 class FrostMolModel {
 public:
     void load(const std::string& ggufPath, int nThreads = 0, int maxCtx = 2048);
@@ -142,7 +155,7 @@ public:
     int forwardBatch(const std::vector<int>& tokens, int startPos, std::vector<float>& logitsFlat,
                      std::vector<int>* argmaxOut);
     // Current KV cache position count (number of tokens processed).
-    int nPast() const { return nPast_; }
+    int nPast() const { return states_[active_].nPast; }
     // Logits produced by the most recent forward/prefill.
     const std::vector<float>& logits() const { return logits_; }
     // P4: batched-verify logits storage ([k][vocab] after forwardBatch);
@@ -160,7 +173,7 @@ public:
     // Returns the prefix length; throws when the prefix does not fit.
     int setPrefix(const std::vector<int>& tokens);
     void clearPrefix();
-    int prefixLength() const { return prefixLen_; }
+    int prefixLength() const { return states_[active_].prefixLen; }
 
     // Cumulative routed-token counts per expert, laid out as
     // [layer * cfg_.nExpert + expert]; cleared by reset()/clearExpertStats().
@@ -184,10 +197,32 @@ public:
     // Pure performance hint; never changes numerical results.
     void prefetchEmbeddingRows(const int* ids, int nIds) const;
 
+    // ---- P5 multi-session batch decode ----
+    // Grow the session array to n (>= 1). Existing sessions keep their state;
+    // newly added ones start empty. Returns the session count.
+    int allocSessions(int n);
+    // Select the session the legacy single-session API acts on. -1 on a bad
+    // index, 0 on success.
+    int selectSession(int idx);
+    int sessionCount() const { return (int)states_.size(); }
+    // Position counter of an arbitrary session (independent of active()).
+    int sessionPast(int idx) const;
+    // One batched decode step across sessions: token t is forwarded at
+    // startPos[t] for sessionIdx[t] each. Embedding, per-layer projections,
+    // dense FFN and lm_head stream their weights once for the whole batch
+    // (weight-stationary, the bandwidth win); attention, cache writes and GDN
+    // recurrences run per token against that token's own session storage.
+    // Bit-identical to running forward() per token sequentially (same kernels,
+    // same accumulation order, attention sees each earlier token's freshly
+    // written row). logitsFlat is resized to [nB][vocab] (session-major);
+    // argmaxOut (optional) receives the per-session greedy argmax. Returns nB.
+    int forwardBatchSessions(const int* sessionIdx, const int* tokenIds, const int* startPos, int nB,
+                             std::vector<float>& logitsFlat, std::vector<int>* argmaxOut);
+
 private:
     // TokenMixer / FFN dispatch entry points (P0 §3.1): bound per layer at
     // load time from the spec; the forward loop never sees concrete impls.
-    using MixerFn = void (FrostMolModel::*)(int layer, int pos);
+    using MixerFn = void (FrostMolModel::*)(int layer, int pos, ModelState& S);
     using FfnFn = void (FrostMolModel::*)(int layer, const float* x, float* out);
 
     // P2 L1 expert cache (opt-in, FIMBULVETR_EXPERT_CACHE=N): a small LRU of
@@ -251,7 +286,9 @@ private:
     void loadFrostMol(int maxCtx);
     void loadFimbulvetr(int maxCtx);
     void readLayerWindows(const std::string& arch);
-    void allocLayerStates();
+    // Allocate the per-layer KV/GDN arrays of one session (size by windows /
+    // storage mode); used by load() for session 0 and by allocSessions().
+    void allocLayerStateArray(std::vector<LayerState>& kv);
     void allocScratch();
     void buildRopeTables();
     std::vector<float> loadFloats(const GgufTensor& t) const;
@@ -275,20 +312,21 @@ private:
 
     // ---- TokenMixer: two implementations (P0 §3.1): projections + RoPE +
     // state write + attention. oProj and the residual run in the common
-    // shell, so neither mixer duplicates them.
+    // shell, so neither mixer duplicates them. Every mixer takes the owning
+    // session: the KV/GDN storage lives in ModelState, not on the model.
     // P4: each mixer is split into a projection stage (h_ -> q_/k_/v_ +
     // optional per-head QK-norm) and an attention stage (RoPE + cache write +
     // attention, operating on explicit q/k/v pointers) so the batched verify
     // path can reuse the exact same attention code per token while the
     // projections run once for the whole draft batch. mixXxx = projectXxx +
-    // attendXxx(layer, pos, q_.data(), k_.data(), v_.data()).
+    // attendXxx(layer, pos, q_.data(), k_.data(), v_.data(), S.kv.data()).
     void projectFullGqa(int layer);
-    void attendFullGqa(int layer, int pos, float* q, float* k, float* v);
+    void attendFullGqa(int layer, int pos, float* q, float* k, float* v, LayerState* kvArr);
     void projectMla(int layer);
-    void attendMla(int layer, int pos, float* q, float* k, float* v);
-    void mixFullGqa(int layer, int pos);
-    void mixMla(int layer, int pos);
-    void mixGdn(int layer, int pos);
+    void attendMla(int layer, int pos, float* q, float* k, float* v, LayerState* kvArr);
+    void mixFullGqa(int layer, int pos, ModelState& S);
+    void mixMla(int layer, int pos, ModelState& S);
+    void mixGdn(int layer, int pos, ModelState& S);
     // FFN: two implementations (P0 §3.1): dense SwiGLU and fine-grained
     // top-k MoE + shared experts.
     void ffnDense(int layer, const float* x, float* out);
@@ -299,13 +337,14 @@ private:
     // Common shell (P0 §3.1): validate -> embedding -> per layer (norm ->
     // mixer -> oProj + residual -> norm -> ffn + residual) -> final norm.
     // All frostmol / fimbulvetr differences live inside the mixers.
-    void forwardBody(int tokenId, int pos);
+    void forwardBody(int tokenId, int pos, ModelState& S);
     void embedToken(int tokenId);
     void projectLogits();
     // Shared cache access: per-layer slot index for an absolute position, row
-    // write (handles fp32/fp16/fp8 storage).
-    int slotOf(int layer, int pos) const;
-    void cacheWriteRow(int layer, int slot, const float* row);
+    // write (handles fp32/fp16/fp8 storage). Both take the owning layer state
+    // so the batched multi-session path can target any session's cache.
+    int slotOf(const LayerState& st, int pos) const;
+    void cacheWriteRow(LayerState& st, int slot, const float* row);
     // P2 L1 expert cache: returns the entry index for (layer, expert) or -1;
     // fill dequantizes the expert's three tensors into the cache (evicting
     // the LRU entry when at capacity). Serial-only: called before the
@@ -330,13 +369,11 @@ private:
     // env FIMBULVETR_KV_WINDOW overrides all layers when set.
     std::vector<int> layerWindows_;
 
-    // Per-layer states (P0 §3.2 LayerState): one KV row storage per layer
-    // (fp32 / fp16 / fp8) with the prefix snapshot embedded.
-    std::vector<LayerState> kv_;
-    int nPast_ = 0;
-
-    std::vector<float> prefixLogits_;
-    int prefixLen_ = 0;
+    // Per-session states (P5): one entry per concurrent session; the legacy
+    // single-session API (forward/prefill/reset/prefix/spec) operates on
+    // states_[active_]. Session 0 is allocated at load time.
+    std::vector<ModelState> states_;
+    int active_ = 0;
 
     std::vector<uint64_t> expertLoads_;
     // Token-local scratch reused every step to keep the hot path allocation-free.

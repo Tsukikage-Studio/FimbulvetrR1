@@ -636,6 +636,7 @@ int main(int argc, char** argv) {
     bool chatMode = false;
     std::string chatName = "霜月";
     int specK = 0; // P4 speculative draft count (0 = off)
+    int batchBench = 0; // P5 multi-session decode bench (>0 = session count)
     std::string ngramTablePath;
     bool buildNgramMode = false;
     std::string ngramCorpus, ngramOut;
@@ -666,6 +667,7 @@ int main(int argc, char** argv) {
         else if (a == "--ids") { idsCsv = need("--ids"); idsMode = true; }
         else if (a == "--dump-logits") dumpLogits = true;
         else if (a == "--speculative") specK = atoi(need("--speculative").c_str());
+        else if (a == "--batch-bench") batchBench = atoi(need("--batch-bench").c_str());
         else if (a == "--ngram-table") ngramTablePath = need("--ngram-table");
         else if (a == "--build-ngram-table") {
             ngramCorpus = need("--build-ngram-table <corpus>");
@@ -693,7 +695,8 @@ int main(int argc, char** argv) {
                pass ? "PASS" : "FAIL");
         return pass ? 0 : 1;
     }
-    if (modelPath.empty() || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode && !buildNgramMode)) {
+    if (modelPath.empty()
+        || (prompt.empty() && !tokenizeMode && !chatMode && !idsMode && !buildNgramMode && batchBench <= 0)) {
         usage();
         return 1;
     }
@@ -724,6 +727,91 @@ int main(int argc, char** argv) {
                 info.headCount, info.headCountKv, info.headDim, info.feedForwardLength,
                 info.expertUsedCount, info.expertCount, nCtx, info.tieWordEmbeddings, info.kvFp16,
                 info.kvQ4, info.kvWindow);
+
+        if (batchBench > 0) {
+            // P5 multi-session decode bench: N identical sessions prefilled
+            // with the same prompt, then (a) all sessions stepped together via
+            // fvBatchStep (one weight pass per layer) and (b) the same N
+            // decodes run sequentially through fvForward. The gap between the
+            // two tok/s numbers is the weight-streaming win.
+            if (prompt.empty()) prompt = "The quick brown fox jumps over the lazy dog";
+            std::vector<int> ids = encodeText(ctx.get(), prompt, 1);
+            const int steps = (std::min)(maxTokens, nCtx - (int)ids.size() - 1);
+            if (steps <= 0) {
+                fprintf(stderr, "错误: prompt 太长，无法批量基准\n");
+                return 1;
+            }
+            if (fvSetSessions(ctx.get(), batchBench) != batchBench) {
+                fprintf(stderr, "错误: 分配 %d 个会话失败\n", batchBench);
+                return 1;
+            }
+            auto argmaxOf = [](const float* lg, int n) {
+                int am = 0;
+                for (int v = 1; v < n; v++) {
+                    if (lg[v] > lg[am]) am = v;
+                }
+                return am;
+            };
+            std::vector<int> idxA((size_t)batchBench), tokA((size_t)batchBench), posA((size_t)batchBench);
+            for (int s = 0; s < batchBench; s++) {
+                fvSelectSession(ctx.get(), s);
+                fvSetPrefix(ctx.get(), nullptr, 0);
+                fvReset(ctx.get());
+                if (!fvPrefill(ctx.get(), ids.data(), (int)ids.size(), 0)) {
+                    fprintf(stderr, "错误: 会话 %d prefill 失败\n", s);
+                    return 1;
+                }
+                idxA[(size_t)s] = s;
+                tokA[(size_t)s] = argmaxOf(fvLogits(ctx.get()), vocabSize);
+                posA[(size_t)s] = fvSessionPast(ctx.get(), s);
+            }
+            std::vector<float> batchLogits((size_t)vocabSize * (size_t)batchBench);
+            std::vector<int> argm((size_t)batchBench, 0);
+            auto tb0 = std::chrono::steady_clock::now();
+            for (int m = 0; m < steps; m++) {
+                if (fvBatchStep(ctx.get(), idxA.data(), tokA.data(), posA.data(), batchBench, batchLogits.data(),
+                                argm.data())) {
+                    fprintf(stderr, "错误: fvBatchStep 失败（step %d）\n", m);
+                    return 1;
+                }
+                for (int s = 0; s < batchBench; s++) {
+                    tokA[(size_t)s] = argm[(size_t)s];
+                    posA[(size_t)s] += 1;
+                }
+            }
+            auto tb1 = std::chrono::steady_clock::now();
+            const double batchSec = std::chrono::duration<double>(tb1 - tb0).count();
+
+            double seqSec = 0.0;
+            for (int s = 0; s < batchBench; s++) {
+                fvSelectSession(ctx.get(), s);
+                fvSetPrefix(ctx.get(), nullptr, 0);
+                fvReset(ctx.get());
+                if (!fvPrefill(ctx.get(), ids.data(), (int)ids.size(), 0)) {
+                    fprintf(stderr, "错误: 会话 %d prefill 失败\n", s);
+                    return 1;
+                }
+                int tok = argmaxOf(fvLogits(ctx.get()), vocabSize);
+                int pos = fvPast(ctx.get());
+                auto ts0 = std::chrono::steady_clock::now();
+                for (int m = 0; m < steps; m++) {
+                    const float* lg = fvForward(ctx.get(), tok, pos);
+                    if (!lg) {
+                        fprintf(stderr, "错误: forward 失败（pos %d）\n", pos);
+                        return 1;
+                    }
+                    tok = argmaxOf(lg, vocabSize);
+                    pos++;
+                }
+                auto ts1 = std::chrono::steady_clock::now();
+                seqSec += std::chrono::duration<double>(ts1 - ts0).count();
+            }
+            fprintf(stderr,
+                    "[batch-bench] sessions=%d steps=%d batched=%.2f tok/s sequential=%.2f tok/s speedup=%.2fx\n",
+                    batchBench, steps, (double)steps * batchBench / batchSec,
+                    (double)steps * batchBench / seqSec, seqSec / batchSec);
+            return 0;
+        }
 
         if (buildNgramMode) {
             return buildNgramTable(ctx.get(), ngramCorpus, ngramOut);

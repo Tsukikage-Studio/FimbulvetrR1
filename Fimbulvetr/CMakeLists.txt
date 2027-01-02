@@ -63,6 +63,28 @@ else()
     target_compile_definitions(fimbulvetr_core PUBLIC FIMBULVETR_X86=0)
 endif()
 
+# Shared ABI library for external hosts that load at runtime (Python ctypes
+# server, UE plugin without static linking). Same sources as fimbulvetr_core;
+# WINDOWS_EXPORT_ALL_SYMBOLS exports the extern "C" fv* functions on MSVC.
+add_library(fimbulvetr_shared SHARED
+    src/gguf.cpp
+    src/tokenizer.cpp
+    src/model.cpp
+    src/kernels.cpp
+    src/kernelsAvx2.cpp
+    src/fimbulvetr.cpp
+)
+target_include_directories(fimbulvetr_shared PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(fimbulvetr_shared PUBLIC Threads::Threads)
+set_target_properties(fimbulvetr_shared PROPERTIES
+    OUTPUT_NAME fimbulvetr
+    WINDOWS_EXPORT_ALL_SYMBOLS ON)
+if(FIMBULVETR_X86)
+    target_compile_definitions(fimbulvetr_shared PUBLIC FIMBULVETR_X86=1)
+else()
+    target_compile_definitions(fimbulvetr_shared PUBLIC FIMBULVETR_X86=0)
+endif()
+
 # CLI 只是 fimbulvetr_core 的一个调用方；后续 UE 插件 FimbulvetrRuntime 同样直接链 fimbulvetr_core
 add_executable(fimbulvetr src/main.cpp)
 target_link_libraries(fimbulvetr PRIVATE fimbulvetr_core)

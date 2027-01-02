@@ -172,6 +172,44 @@ const float* fvSpecVerify(FvContext* ctx, const int* drafts, int nDrafts, int st
  * -1 on error. */
 int fvPrefetchTokens(FvContext* ctx, const int* ids, int nIds);
 
+/* ---- P5 multi-session batch decode ----
+ * One fvContext can hold several independent sessions (each with its own KV
+ * cache, locked prefix and position counter). The legacy single-session API
+ * above always operates on the ACTIVE session (index 0 by default; switch
+ * with fvSelectSession). fvBatchStep forwards one token per session in a
+ * single weight pass, which is what turns N concurrent streams into one
+ * bandwidth-bounded decode. */
+
+/* Allocate n sessions (>= 1). Existing sessions keep their state; newly added
+ * ones start empty (past = 0, no prefix). Shrinking drops the tail sessions.
+ * The active index resets to 0 when the previous one no longer exists.
+ * Returns the session count, or -1 on error. */
+int fvSetSessions(FvContext* ctx, int n);
+
+/* Select the session the legacy API (fvForward/fvPrefill/fvReset/fvSetPrefix/
+ * fvPast/fvLogits/...) acts on. Returns 0 on success, -1 on a bad index. */
+int fvSelectSession(FvContext* ctx, int idx);
+
+/* Number of sessions allocated (>= 1). */
+int fvSessionCount(const FvContext* ctx);
+
+/* Position counter (tokens processed) of an arbitrary session, independent of
+ * the active selection. -1 on a bad index. */
+int fvSessionPast(const FvContext* ctx, int idx);
+
+/* One batched decode step: forwards tokenIds[t] at startPos[t] for session
+ * sessionIdx[t], t in [0, nB). Embedding, per-layer projections, dense FFN
+ * and lm_head stream their weights once for the whole batch; attention,
+ * cache writes and GDN recurrences run per session against that session's
+ * storage. Bit-identical to nB sequential fvForward calls on the same
+ * starting states. outLogits (must hold nB * fvVocabSize() floats) receives
+ * session-major logits rows; outArgmax (may be NULL) receives nB greedy
+ * argmax values. Sessions absent from the batch keep their state. Returns 0
+ * on success, -1 on error (bad arguments, position beyond a session's
+ * context, or token id out of range). */
+int fvBatchStep(FvContext* ctx, const int* sessionIdx, const int* tokenIds, const int* startPos, int nB,
+                float* outLogits, int* outArgmax);
+
 #ifdef __cplusplus
 }
 #endif
